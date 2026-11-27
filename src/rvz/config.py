@@ -114,6 +114,8 @@ class TrainConfig:
     save_every: int = 500
     lpips_weight: float = 0.2  # 感知损失权重 λ（SPEC §6.1）
     num_workers: int = 0
+    prev_noise_max: float = 0.7  # M4 fm_rec 训练时上一步图像加噪强度上限（初值）
+    p_drop_prev: float = 0.2  # M4 fm_rec 训练时随机丢弃 prev 条件的概率（对齐首步与防捷径）
 
     def __post_init__(self) -> None:
         if self.batch <= 0 or self.steps <= 0 or self.log_every <= 0 or self.save_every <= 0:
@@ -126,6 +128,10 @@ class TrainConfig:
             raise ValueError("train.lpips_weight 必须非负")
         if self.num_workers < 0:
             raise ValueError("train.num_workers 必须非负")
+        if not 0.0 <= self.prev_noise_max <= 1.0:
+            raise ValueError("train.prev_noise_max 必须在 [0, 1] 内")
+        if not 0.0 <= self.p_drop_prev < 1.0:
+            raise ValueError("train.p_drop_prev 必须在 [0, 1) 内")
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,14 @@ class EvalConfig:
     steps: list[int] = field(default_factory=lambda: [1, 2, 4, 50])
     warmup: int = 10  # SPEC §7.5
     iters: int = 50
+    rollout_steps: int = 10  # SPEC §7.4 默认滚动推理步数 K=10
+    prev_noise_infer: float = 0.15  # M4 滚动推理时对自身上一步预测施加的噪声强度（初值）
+
+    def __post_init__(self) -> None:
+        if self.rollout_steps <= 0:
+            raise ValueError("eval.rollout_steps 必须为正整数")
+        if not 0.0 <= self.prev_noise_infer <= 1.0:
+            raise ValueError("eval.prev_noise_infer 必须在 [0, 1] 内")
 
 
 @dataclass(frozen=True)

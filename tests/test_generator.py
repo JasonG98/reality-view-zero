@@ -4,7 +4,13 @@ import pytest
 import torch
 
 from rvz.geometry import intrinsics_from_fovy
-from rvz.models.generator import Generator, GeneratorCondition, build_condition, math_attention_ctx
+from rvz.models.generator import (
+    Generator,
+    GeneratorCondition,
+    add_prev_noise,
+    build_condition,
+    math_attention_ctx,
+)
 from rvz.models.sampler import sample
 
 
@@ -203,3 +209,118 @@ def test_fm_sampler_with_real_generator_is_deterministic() -> None:
     assert torch.isfinite(a).all()
     assert a.min().item() >= -1.0 and a.max().item() <= 1.0
     torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+
+
+def test_add_prev_noise_endpoints_and_determinism() -> None:
+    clean = torch.linspace(-1.0, 1.0, 2 * 3 * 16 * 16).view(2, 3, 16, 16)
+    zero = add_prev_noise(clean, torch.zeros(2), generator=torch.Generator().manual_seed(0))
+    torch.testing.assert_close(zero, clean, atol=0.0, rtol=0.0)
+
+    a = add_prev_noise(clean, torch.tensor([0.2, 0.7]), generator=torch.Generator().manual_seed(5))
+    b = add_prev_noise(clean, torch.tensor([0.2, 0.7]), generator=torch.Generator().manual_seed(5))
+    torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+    assert not torch.allclose(a[0], clean[0], atol=1e-4)
+
+
+def test_generator_prev_condition_gradients_mask_equivalence_and_m3_compat() -> None:
+    # M3 旧 model_meta 不含 use_prev 字段，必须可无缝加载且禁止传入 prev。
+    m3_meta = {
+        "feat_dim": 12,
+        "num_ctx_patches": 4,
+        "encoder_res": 32,
+        "drone_res": 16,
+        "patch": 8,
+        "dim": 16,
+        "depth": 2,
+        "heads": 4,
+        "p_drop": 0.0,
+    }
+    m3_model = Generator(**m3_meta)
+    assert m3_model.use_prev is False
+    assert all(not name.startswith("prev_") for name in m3_model.state_dict())
+
+    x_t, t, base_cond = _make_tiny_inputs(batch=2)
+    prev_img = torch.randn_like(x_t)
+    prev_noise = torch.tensor([0.1, 0.5])
+    with pytest.raises(ValueError, match="use_prev=False"):
+        m3_model(
+            x_t,
+            t,
+            base_cond.ctx_feats,
+            base_cond.rays_ctx,
+            base_cond.rays_tgt,
+            prev=prev_img,
+            rays_prev=base_cond.rays_tgt,
+            prev_noise=prev_noise,
+        )
+
+    # use_prev=True：梯度覆盖全部 prev_* 参数。
+    rec_model = Generator(**m3_meta, use_prev=True)
+    target = torch.randn_like(x_t)
+    optimizer = torch.optim.AdamW(rec_model.parameters(), lr=1e-2)
+    for _ in range(2):
+        optimizer.zero_grad()
+        out = rec_model(
+            x_t,
+            t,
+            base_cond.ctx_feats,
+            base_cond.rays_ctx,
+            base_cond.rays_tgt,
+            prev=prev_img,
+            rays_prev=base_cond.rays_tgt,
+            prev_noise=prev_noise,
+            prev_mask=torch.tensor([True, True]),
+        )
+        assert out.shape == (2, 3, 16, 16) and torch.isfinite(out).all()
+        (out - target).square().mean().backward()
+        optimizer.step()
+
+    prev_params = [(n, p) for n, p in rec_model.named_parameters() if n.startswith("prev_")]
+    assert len(prev_params) > 0
+    assert all(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0 for _, p in prev_params
+    )
+
+    # 关键性质：首步推理 prev=None 必须与训练时 prev_mask=False 严格数值等价。
+    rec_model.eval()
+    out_none = rec_model(x_t, t, base_cond.ctx_feats, base_cond.rays_ctx, base_cond.rays_tgt)
+    out_masked = rec_model(
+        x_t,
+        t,
+        base_cond.ctx_feats,
+        base_cond.rays_ctx,
+        base_cond.rays_tgt,
+        prev=prev_img * 5.0,
+        rays_prev=base_cond.rays_tgt,
+        prev_noise=prev_noise,
+        prev_mask=torch.tensor([False, False]),
+    )
+    torch.testing.assert_close(out_none, out_masked, atol=1e-5, rtol=0.0)
+
+    # 启用 prev 时输出应明显响应 prev 内容，且 sampler 能透传 prev 条件。
+    out_with_prev = rec_model(
+        x_t,
+        t,
+        base_cond.ctx_feats,
+        base_cond.rays_ctx,
+        base_cond.rays_tgt,
+        prev=prev_img,
+        rays_prev=base_cond.rays_tgt,
+        prev_noise=prev_noise,
+    )
+    assert not torch.allclose(out_none, out_with_prev, atol=1e-5)
+
+    cond_with_prev = GeneratorCondition(
+        ctx_feats=base_cond.ctx_feats,
+        rays_ctx=base_cond.rays_ctx,
+        rays_tgt=base_cond.rays_tgt,
+        prev=prev_img,
+        rays_prev=base_cond.rays_tgt,
+        prev_noise=prev_noise,
+    )
+    sampled_no_prev = sample(rec_model, base_cond, steps=3, kind="fm", generator=torch.Generator().manual_seed(9))
+    sampled_with_prev = sample(
+        rec_model, cond_with_prev, steps=3, kind="fm", generator=torch.Generator().manual_seed(9)
+    )
+    assert torch.isfinite(sampled_with_prev).all()
+    assert not torch.allclose(sampled_no_prev, sampled_with_prev, atol=1e-5)

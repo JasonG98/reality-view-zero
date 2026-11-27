@@ -7,7 +7,7 @@ import pytest
 
 from rvz import cli
 from rvz.config import Config
-from rvz.evaluate.metrics import EvalReport, MetricSummary
+from rvz.evaluate.metrics import EvalReport, MetricSummary, RolloutReport, RolloutStepMetrics
 
 
 @pytest.mark.parametrize(("passed", "expected_exit_code"), [(True, 0), (False, 1)])
@@ -170,7 +170,20 @@ def test_train_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         "regress",
         Path("runs/reg_d0"),
         resume=True,
+        init_from=None,
         overfit_seed=7,
+    )
+
+    run_train_mock.reset_mock()
+    exit_code = cli.main(["train", "--stage", "fm_rec", "--run", "rec_d1", "--init-from", "runs/fm/ckpt/latest.pt"])
+    assert exit_code == 0
+    run_train_mock.assert_called_once_with(
+        config,
+        "fm_rec",
+        Path("runs/rec_d1"),
+        resume=False,
+        init_from="runs/fm/ckpt/latest.pt",
+        overfit_seed=None,
     )
 
 
@@ -216,6 +229,63 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match=r"只能指定"):
         cli.main(["eval"])
 
+    rollout_dummy = RolloutReport(
+        name="fm_rec",
+        split="val",
+        num_trajectories=2,
+        rollout_steps=10,
+        start_step=1,
+        sample_steps=50,
+        prev_noise_infer=0.15,
+        per_step=[RolloutStepMetrics(1, MetricSummary(0.2, 0.01), MetricSummary(21.0, 0.5), MetricSummary(0.7, 0.02))],
+        overall_lpips=MetricSummary(0.2, 0.01),
+        overall_psnr=MetricSummary(21.0, 0.5),
+        overall_ssim=MetricSummary(0.7, 0.02),
+        step1_lpips=0.2,
+        stepK_lpips=0.21,
+        drift_ratio=1.05,
+        drift_threshold=1.3,
+        drift_passed=True,
+        platform="test",
+        git_hash=None,
+        timestamp="now",
+        checkpoint="runs/r/ckpt/latest.pt",
+        use_ema=True,
+    )
+    eval_rollout_mock = Mock(return_value=rollout_dummy)
+    monkeypatch.setattr(cli, "evaluate_rollout", eval_rollout_mock)
+    assert (
+        cli.main(
+            [
+                "eval",
+                "--checkpoint",
+                "runs/r/ckpt/latest.pt",
+                "--rollout",
+                "10",
+                "--rollout-start",
+                "5",
+                "--prev-noise",
+                "0.2",
+                "--steps",
+                "50",
+            ]
+        )
+        == 0
+    )
+    eval_rollout_mock.assert_called_once_with(
+        "runs/r/ckpt/latest.pt",
+        config,
+        split="val",
+        seeds=None,
+        out_dir=Path("runs/rollout_latest"),
+        use_ema=True,
+        steps=50,
+        rollout_steps=10,
+        start_step=5,
+        prev_noise_infer=0.2,
+        max_trajectories=None,
+    )
+
 
 def test_sample_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     config = Config()
@@ -255,4 +325,40 @@ def test_sample_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         out_dir="runs/samples/out",
         use_ema=False,
         sample_seed=7,
+    )
+
+    rollout_sample_mock = Mock(return_value={"strip": Path("runs/samples/r/rollout_strip.png")})
+    monkeypatch.setattr(cli, "sample_rollout_checkpoint", rollout_sample_mock)
+    assert (
+        cli.main(
+            [
+                "sample",
+                "--checkpoint",
+                "runs/rec/ckpt/latest.pt",
+                "--seed",
+                "10000",
+                "--step",
+                "1",
+                "--rollout-steps",
+                "10",
+                "--prev-noise",
+                "0.15",
+                "--out",
+                "runs/samples/r",
+            ]
+        )
+        == 0
+    )
+    rollout_sample_mock.assert_called_once_with(
+        "runs/rec/ckpt/latest.pt",
+        config,
+        seed=10000,
+        start_step=1,
+        drone_index=0,
+        rollout_steps=10,
+        steps=50,
+        prev_noise_infer=0.15,
+        out_dir="runs/samples/r",
+        use_ema=True,
+        sample_seed=0,
     )

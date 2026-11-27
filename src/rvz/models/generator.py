@@ -79,6 +79,25 @@ def _build_2d_sincos_pos_embed(grid_size: int, dim: int) -> torch.Tensor:
     return pos.unsqueeze(0)
 
 
+def add_prev_noise(
+    prev: torch.Tensor,
+    noise_level: torch.Tensor,
+    *,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """按线性插值 `(1 - s) * prev + s * eps` 对上一步无人机图像加噪，供训练与滚动推理共用。"""
+    assert prev.ndim == 4 and prev.shape[1] == 3, f"prev 形状应为 (B,3,Hd,Wd)，实际 {tuple(prev.shape)}"
+    batch = prev.shape[0]
+    assert noise_level.shape == (batch,), f"noise_level 形状应为 ({batch},)，实际 {tuple(noise_level.shape)}"
+    device = prev.device
+    if generator is not None and generator.device != device:
+        noise = torch.randn(prev.shape, generator=generator, device=generator.device, dtype=torch.float32).to(device)
+    else:
+        noise = torch.randn(prev.shape, generator=generator, device=device, dtype=torch.float32)
+    s = noise_level.float().clamp(0.0, 1.0).view(batch, 1, 1, 1)
+    return (1.0 - s) * prev.float() + s * noise
+
+
 @dataclass(frozen=True)
 class GeneratorCondition:
     """采样与训练复用的预计算几何与特征条件，避免多步采样重复算 Plücker 射线。"""
@@ -86,7 +105,10 @@ class GeneratorCondition:
     ctx_feats: torch.Tensor  # (B, 2, 4, N_ctx, feat_dim)
     rays_ctx: torch.Tensor  # (B, 2, 4, N_ctx, 6)
     rays_tgt: torch.Tensor  # (B, N_tgt, 6)
-    prev: torch.Tensor | None = None  # (B, 3, Hd, Wd)，M4 时间递归预留
+    prev: torch.Tensor | None = None  # (B, 3, Hd, Wd) 加噪后的上一步无人机图像
+    rays_prev: torch.Tensor | None = None  # (B, N_tgt, 6) 上一步无人机相机在目标时刻 Base 系的 Plücker 射线
+    prev_noise: torch.Tensor | None = None  # (B,) 上一步图像噪声等级 s ∈ [0, 1]
+    prev_mask: torch.Tensor | None = None  # (B,) bool，True 表示启用 prev，False 表示首步或丢弃
 
     def __post_init__(self) -> None:
         assert self.ctx_feats.ndim == 5 and self.ctx_feats.shape[1:3] == (2, 4), (
@@ -99,10 +121,23 @@ class GeneratorCondition:
         assert self.rays_tgt.ndim == 3 and self.rays_tgt.shape[0] == batch and self.rays_tgt.shape[2] == 6, (
             f"rays_tgt 形状应为 (B,N_tgt,6)，实际 {tuple(self.rays_tgt.shape)}"
         )
+        num_tgt = self.rays_tgt.shape[1]
         if self.prev is not None:
             assert self.prev.ndim == 4 and self.prev.shape[:2] == (batch, 3), (
                 f"prev 形状应为 (B,3,Hd,Wd)，实际 {tuple(self.prev.shape)}"
             )
+            assert self.rays_prev is not None and self.rays_prev.shape == (batch, num_tgt, 6), (
+                f"提供 prev 时 rays_prev 形状应为 {(batch, num_tgt, 6)}"
+            )
+            assert self.prev_noise is not None and self.prev_noise.shape == (batch,), (
+                f"提供 prev 时 prev_noise 形状应为 ({batch},)"
+            )
+            if self.prev_mask is not None:
+                assert self.prev_mask.shape == (batch,) and self.prev_mask.dtype == torch.bool, (
+                    f"prev_mask 应为 ({batch},) bool 张量"
+                )
+        else:
+            assert self.prev_noise is None and self.prev_mask is None, "prev 为 None 时不得提供 prev_noise 或 prev_mask"
 
 
 def build_condition(
@@ -116,6 +151,9 @@ def build_condition(
     drone_res: int,
     tgt_patch: int,
     prev: torch.Tensor | None = None,
+    prev_T: torch.Tensor | None = None,
+    prev_noise: torch.Tensor | None = None,
+    prev_mask: torch.Tensor | None = None,
 ) -> GeneratorCondition:
     """由目标 Base 系位姿与内参构造 `GeneratorCondition`（纯张量，不依赖 data 模块）。"""
     assert ctx_feats.ndim == 5 and ctx_feats.shape[1:3] == (2, 4)
@@ -133,7 +171,19 @@ def build_condition(
     K_ctx_expanded = K_ctx.unsqueeze(1).expand(batch, 2, 4, 3, 3)
     rays_ctx = plucker_rays(K_ctx_expanded, ctx_T_tgt, encoder_res, encoder_res, ctx_patch)
     rays_tgt = plucker_rays(K_tgt, tgt_T, drone_res, drone_res, tgt_patch)
-    return GeneratorCondition(ctx_feats=ctx_feats, rays_ctx=rays_ctx, rays_tgt=rays_tgt, prev=prev)
+    rays_prev: torch.Tensor | None = None
+    if prev is not None:
+        assert prev_T is not None and prev_T.shape == (batch, 4, 4), "提供 prev 时必须给出 (B,4,4) 的 prev_T"
+        rays_prev = plucker_rays(K_tgt, prev_T, drone_res, drone_res, tgt_patch)
+    return GeneratorCondition(
+        ctx_feats=ctx_feats,
+        rays_ctx=rays_ctx,
+        rays_tgt=rays_tgt,
+        prev=prev,
+        rays_prev=rays_prev,
+        prev_noise=prev_noise,
+        prev_mask=prev_mask,
+    )
 
 
 class _SelfAttention(nn.Module):
@@ -264,6 +314,7 @@ class Generator(nn.Module):
         depth: int = 12,
         heads: int = 8,
         p_drop: float = 0.15,
+        use_prev: bool = False,
     ) -> None:
         super().__init__()
         if feat_dim <= 0 or num_ctx_patches <= 0 or encoder_res <= 0 or drone_res <= 0:
@@ -284,6 +335,7 @@ class Generator(nn.Module):
         self.depth = depth
         self.heads = heads
         self.p_drop = p_drop
+        self.use_prev = use_prev
         self.tgt_grid = drone_res // patch
         self.num_tgt_patches = self.tgt_grid * self.tgt_grid
         self.patch_dim = 3 * patch * patch
@@ -317,10 +369,25 @@ class Generator(nn.Module):
         nn.init.zeros_(self.dt_mlp[2].weight)
         nn.init.zeros_(self.dt_mlp[2].bias)
 
+        # 仅在 use_prev=True 时注册时间递归分支参数，保证 M3 fm checkpoint state_dict 零破坏加载。
+        self.prev_embed: nn.Linear | None = None
+        self.prev_type_embed: nn.Parameter | None = None
+        self.prev_noise_mlp: nn.Sequential | None = None
+        self.prev_norm: nn.LayerNorm | None = None
+        if use_prev:
+            self.prev_embed = nn.Linear(self.patch_dim, dim)
+            self.prev_type_embed = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
+            self.prev_noise_mlp = nn.Sequential(
+                nn.Linear(self.time_freq_dim, dim),
+                nn.SiLU(),
+                nn.Linear(dim, dim),
+            )
+            self.prev_norm = nn.LayerNorm(dim, eps=1e-6)
+
         self.blocks = nn.ModuleList([_DiTBlock(dim, heads) for _ in range(depth)])
         self.final_layer = _FinalLayer(dim, self.patch_dim)
 
-    def model_meta(self) -> dict[str, int | float]:
+    def model_meta(self) -> dict[str, int | float | bool]:
         return {
             "feat_dim": self.feat_dim,
             "num_ctx_patches": self.num_ctx_patches,
@@ -331,6 +398,7 @@ class Generator(nn.Module):
             "depth": self.depth,
             "heads": self.heads,
             "p_drop": self.p_drop,
+            "use_prev": self.use_prev,
         }
 
     def _sample_camera_mask(
@@ -355,6 +423,25 @@ class Generator(nn.Module):
         )
         return keep_tokens
 
+    def _combine_context_masks(
+        self,
+        batch: int,
+        device: torch.device,
+        ctx_mask: torch.Tensor | None,
+        prev_mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        n_ctx = 2 * 4 * self.num_ctx_patches
+        n_prev = self.num_tgt_patches
+        prev_all_keep = prev_mask is None or bool(prev_mask.all().item())
+        if ctx_mask is None and prev_all_keep:
+            return None
+        base_ctx = torch.ones((batch, 1, 1, n_ctx), dtype=torch.bool, device=device) if ctx_mask is None else ctx_mask
+        if prev_mask is None:
+            prev_tokens_mask = torch.ones((batch, 1, 1, n_prev), dtype=torch.bool, device=device)
+        else:
+            prev_tokens_mask = prev_mask.view(batch, 1, 1, 1).expand(batch, 1, 1, n_prev)
+        return torch.cat([base_ctx, prev_tokens_mask], dim=-1)
+
     def forward(
         self,
         x_t: torch.Tensor,
@@ -365,10 +452,13 @@ class Generator(nn.Module):
         *,
         r: torch.Tensor | None = None,
         prev: torch.Tensor | None = None,
+        rays_prev: torch.Tensor | None = None,
+        prev_noise: torch.Tensor | None = None,
+        prev_mask: torch.Tensor | None = None,
         use_math_attn: bool | None = None,
         dropout_generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        """从带噪图像 `x_t`、时间步 `t`（及可选 `r`）与多视角几何条件预测去噪图像 `x_hat`。"""
+        """从带噪图像 `x_t`、时间步 `t`（及可选 `r`、`prev`）与多视角几何条件预测去噪图像 `x_hat`。"""
         assert x_t.ndim == 4 and x_t.shape[1:] == (3, self.drone_res, self.drone_res), (
             f"x_t 形状应为 (B,3,{self.drone_res},{self.drone_res})，实际 {tuple(x_t.shape)}"
         )
@@ -385,8 +475,6 @@ class Generator(nn.Module):
         assert rays_tgt.shape == (batch, self.num_tgt_patches, 6), (
             f"rays_tgt 形状应为 {(batch, self.num_tgt_patches, 6)}，实际 {tuple(rays_tgt.shape)}"
         )
-        if prev is not None:
-            raise NotImplementedError("时间递归条件 prev 将在 M4 (fm_rec) 实现")
 
         patches = rearrange(x_t, "b c (gh p1) (gw p2) -> b (gh gw) (p1 p2 c)", p1=self.patch, p2=self.patch)
         tokens = self.x_embed(patches) + self.tgt_pos_embed + self.ray_embed(rays_tgt)
@@ -401,6 +489,34 @@ class Generator(nn.Module):
             _sinusoidal_embedding(dt, self.time_freq_dim)
         )
         ctx_mask = self._sample_camera_mask(batch, x_t.device, dropout_generator)
+
+        if prev is not None:
+            if not self.use_prev:
+                raise ValueError("当前 Generator 未启用时间递归（use_prev=False），不能传入 prev")
+            assert self.prev_embed is not None and self.prev_type_embed is not None
+            assert self.prev_noise_mlp is not None and self.prev_norm is not None
+            assert prev.shape == (batch, 3, self.drone_res, self.drone_res), (
+                f"prev 形状应为 (B,3,{self.drone_res},{self.drone_res})，实际 {tuple(prev.shape)}"
+            )
+            assert rays_prev is not None and rays_prev.shape == (batch, self.num_tgt_patches, 6), (
+                f"rays_prev 形状应为 {(batch, self.num_tgt_patches, 6)}"
+            )
+            assert prev_noise is not None and prev_noise.shape == (batch,), f"prev_noise 形状应为 ({batch},)"
+            if prev_mask is not None:
+                assert prev_mask.shape == (batch,) and prev_mask.dtype == torch.bool, (
+                    f"prev_mask 应为 ({batch},) bool 张量"
+                )
+            prev_patches = rearrange(prev, "b c (gh p1) (gw p2) -> b (gh gw) (p1 p2 c)", p1=self.patch, p2=self.patch)
+            noise_emb = self.prev_noise_mlp(_sinusoidal_embedding(prev_noise, self.time_freq_dim)).unsqueeze(1)
+            prev_tokens = self.prev_norm(
+                self.prev_embed(prev_patches)
+                + self.tgt_pos_embed
+                + self.ray_embed(rays_prev)
+                + self.prev_type_embed
+                + noise_emb
+            )
+            ctx_tokens = torch.cat([ctx_tokens, prev_tokens], dim=1)
+            ctx_mask = self._combine_context_masks(batch, x_t.device, ctx_mask, prev_mask)
 
         for block in self.blocks:
             tokens = block(tokens, ctx_tokens, time_cond, ctx_mask=ctx_mask, use_math_attn=use_math_attn)

@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from rvz.models.generator import Generator, GeneratorCondition
+from rvz.models.generator import Generator, GeneratorCondition, add_prev_noise
 
 
 class LpipsFn(Protocol):
@@ -100,6 +100,38 @@ def loss_regress(
     return total
 
 
+def sample_prev_condition(
+    prev_rgb: torch.Tensor,
+    *,
+    noise_max: float,
+    p_drop_prev: float,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """为 `fm_rec` 训练采样加噪后的上一步图像、噪声强度 `s ~ U(0, noise_max)` 与有效掩码。"""
+    assert prev_rgb.ndim == 4 and prev_rgb.shape[1] == 3
+    if not 0.0 <= noise_max <= 1.0:
+        raise ValueError(f"noise_max 必须在 [0, 1] 内：{noise_max}")
+    if not 0.0 <= p_drop_prev < 1.0:
+        raise ValueError(f"p_drop_prev 必须在 [0, 1) 内：{p_drop_prev}")
+    batch = prev_rgb.shape[0]
+    device = prev_rgb.device
+    if generator is not None and generator.device != device:
+        noise_level = torch.rand((batch,), generator=generator, device=generator.device, dtype=torch.float32).to(device)
+        keep_probs = torch.rand((batch,), generator=generator, device=generator.device, dtype=torch.float32).to(device)
+    else:
+        noise_level = torch.rand((batch,), generator=generator, device=device, dtype=torch.float32)
+        keep_probs = torch.rand((batch,), generator=generator, device=device, dtype=torch.float32)
+    noise_level = noise_level * noise_max
+    prev_noisy = add_prev_noise(prev_rgb, noise_level, generator=generator)
+    prev_mask = keep_probs >= p_drop_prev
+    # 被丢弃样本除经 attention mask 遮蔽外同步清零，彻底杜绝任何信息泄漏。
+    if not bool(prev_mask.all().item()):
+        keep_f = prev_mask.view(batch, 1, 1, 1).float()
+        prev_noisy = prev_noisy * keep_f
+        noise_level = torch.where(prev_mask, noise_level, torch.ones_like(noise_level))
+    return prev_noisy, noise_level, prev_mask
+
+
 def loss_fm(
     gen: Generator,
     x1: torch.Tensor,
@@ -109,8 +141,18 @@ def loss_fm(
     lpips_weight: float = 0.0,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """SPEC §6.1 fm 阶段损失：线性插值构造 x_t，在 x 空间计算 MSE + λ·LPIPS。"""
+    """SPEC §6.1 fm / fm_rec 阶段损失：线性插值构造 x_t，在 x 空间计算 MSE + λ·LPIPS。"""
     x_t, t = sample_fm_inputs(x1, generator=generator)
-    x_hat = gen(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt, prev=cond.prev)
+    x_hat = gen(
+        x_t,
+        t,
+        cond.ctx_feats,
+        cond.rays_ctx,
+        cond.rays_tgt,
+        prev=cond.prev,
+        rays_prev=cond.rays_prev,
+        prev_noise=cond.prev_noise,
+        prev_mask=cond.prev_mask,
+    )
     total, _, _ = x_prediction_loss_breakdown(x_hat, x1, lpips_fn=lpips_fn, lpips_weight=lpips_weight)
     return total

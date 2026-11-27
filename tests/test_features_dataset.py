@@ -87,6 +87,9 @@ def test_episode_dataset_pose_transforms_intrinsics_and_splits(tmp_path: Path) -
         np.testing.assert_allclose(actual_prev_W, expected_prev_W, atol=1e-5)
         np.testing.assert_allclose(sample.ctx_T_tgt[1, cam].numpy(), ep_train["T_B_Crobot"][cam], atol=1e-6)
     np.testing.assert_allclose(T_W_Bt @ sample.tgt_T.numpy(), ep_train["T_W_Cdrone"][t, m], atol=1e-5)
+    np.testing.assert_allclose(T_W_Bt @ sample.prev_T.numpy(), ep_train["T_W_Cdrone"][t - 1, m], atol=1e-5)
+    assert train_ds.trajectories() == [(3, 0, 4), (3, 1, 4)]
+    assert train_ds.find_index(3, 2, 1) == 3
 
     # 验证 K_ctx 从 64x64 同步缩放到 encoder.res=32x32，且逐相机独立保留。
     for cam in range(4):
@@ -115,6 +118,7 @@ def test_sample_shape_assertions_and_bad_cache_rejected(tmp_path: Path) -> None:
             K_tgt=torch.zeros(3, 3),
             tgt_rgb=torch.zeros(3, 8, 8),
             prev_rgb=torch.zeros(3, 8, 8),
+            prev_T=torch.zeros(4, 4),
             meta={"seed": 0, "t": 1, "m": 0},
         )
 

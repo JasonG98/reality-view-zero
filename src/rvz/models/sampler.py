@@ -57,6 +57,9 @@ def sample(
                 cond.rays_ctx,
                 cond.rays_tgt,
                 prev=cond.prev,
+                rays_prev=cond.rays_prev,
+                prev_noise=cond.prev_noise,
+                prev_mask=cond.prev_mask,
             )
         velocity = (x_hat.float() - x) / max(1.0 - t_curr, _DENOM_EPS)
         x = x + dt * velocity

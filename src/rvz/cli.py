@@ -18,8 +18,14 @@ from rvz.data.dataset import SplitName
 from rvz.data.features import cache_features, feature_cache_dir
 from rvz.data.viz import viz_episode
 from rvz.doctor import run_doctor  # 须晚于 MUJOCO_GL 设置
-from rvz.evaluate.metrics import EvalReport, evaluate_checkpoint, evaluate_copy_nearest_cam
-from rvz.evaluate.report import sample_checkpoint
+from rvz.evaluate.metrics import (
+    EvalReport,
+    RolloutReport,
+    evaluate_checkpoint,
+    evaluate_copy_nearest_cam,
+    evaluate_rollout,
+)
+from rvz.evaluate.report import sample_checkpoint, sample_rollout_checkpoint
 from rvz.models.encoder import FrozenEncoder
 from rvz.sim.record import generate_many
 from rvz.train.loop import StageName
@@ -143,10 +149,11 @@ class TrainCommand:
     """统一训练入口（SPEC §6、§9）。
 
     Args:
-        stage: 训练阶段（regress / fm）。
+        stage: 训练阶段（regress / fm / fm_rec）。
         run: 运行名或目录（单个名称自动写入 runs/<name>）。
         config: YAML 配置路径。
         resume: 从 <run_dir>/ckpt/latest.pt 恢复训练。
+        init_from: 可选热启动源 checkpoint（如由 fm 热启动 fm_rec，与 resume 互斥）。
         overfit_episode: 仅使用指定 seed 的单个 episode 训练。
         overrides: 覆盖配置项。
     """
@@ -155,6 +162,7 @@ class TrainCommand:
     run: str = "regress"
     config: str | None = None
     resume: bool = False
+    init_from: str | None = None
     overfit_episode: int | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
@@ -169,9 +177,11 @@ class SampleCommand:
     Args:
         checkpoint: checkpoint 路径。
         seed: episode 随机种子。
-        step: 时刻下标（>= 1）。
+        step: 起始时刻下标（>= 1）。
         drone_index: 无人机下标（从 0 开始）。
-        steps: fm 采样步数（默认 50）。
+        steps: fm / fm_rec 采样步数（默认 50）。
+        rollout_steps: 滚动推理步数；1 为单步对比图，>1 导出多步滚动条带图。
+        prev_noise: 滚动推理时对上一步预测施加的噪声强度，缺省用 eval.prev_noise_infer。
         out: 输出目录。
         use_ema: 优先使用 EMA 权重。
         sample_seed: 初始高斯噪声随机种子。
@@ -184,6 +194,8 @@ class SampleCommand:
     step: int = 1
     drone_index: int = 0
     steps: int = 50
+    rollout_steps: int = 1
+    prev_noise: float | None = None
     out: str = "runs/samples/latest"
     use_ema: bool = True
     sample_seed: int = 0
@@ -196,7 +208,7 @@ class SampleCommand:
 
 @dataclass(frozen=True)
 class EvalCommand:
-    """评估基线或 checkpoint，在指定划分上计算 LPIPS/PSNR/SSIM 并写 report.json。
+    """评估基线或 checkpoint，在指定划分上计算 LPIPS/PSNR/SSIM 或滚动漂移曲线。
 
     Args:
         config: YAML 配置路径。
@@ -204,10 +216,13 @@ class EvalCommand:
         checkpoint: 待评估 checkpoint 路径（与 baseline 二选一）。
         split: 评估划分（默认 val）。
         seeds: 可选 half-open seed 范围 a:b，覆盖 split。
-        out: report.json 输出目录，缺省为 runs/eval_<name>。
+        out: 报告输出目录，缺省为 runs/eval_<name>。
         use_ema: 评估 checkpoint 时优先使用 EMA 权重。
-        steps: fm 采样步数（默认 50）。
-        max_samples: 可选最大评估样本数。
+        steps: fm / fm_rec 采样步数（默认 50）。
+        rollout: 若指定则运行 K 步滚动漂移评估（SPEC §7.4，例如 --rollout 10）。
+        rollout_start: 滚动评估起始时刻下标（默认 1）。
+        prev_noise: 滚动评估时对上一步预测施加的噪声强度，缺省用 eval.prev_noise_infer。
+        max_samples: 可选最大评估样本数（滚动模式下为最大轨迹数）。
         overrides: 覆盖配置项。
     """
 
@@ -219,6 +234,9 @@ class EvalCommand:
     out: str | None = None
     use_ema: bool = True
     steps: int = 50
+    rollout: int | None = None
+    rollout_start: int = 1
+    prev_noise: float | None = None
     max_samples: int | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
@@ -245,6 +263,20 @@ def _print_eval_report(report: EvalReport, out_dir: Path) -> None:
         f"SSIM={report.ssim.mean:.4f}±{report.ssim.std:.4f}"
     )
     print(f"报告：{out_dir / 'report.json'}")
+
+
+def _print_rollout_report(report: RolloutReport, out_dir: Path) -> None:
+    curve = " ".join(f"k{item.step_idx}={item.lpips.mean:.4f}" for item in report.per_step)
+    print(
+        f"[{report.name} rollout K={report.rollout_steps} start={report.start_step}] "
+        f"split={report.split} traj={report.num_trajectories} | "
+        f"step1={report.step1_lpips:.4f} -> step{report.rollout_steps}={report.stepK_lpips:.4f} "
+        f"(ratio={report.drift_ratio:.3f}, <= {report.drift_threshold:.1f}: {'✅' if report.drift_passed else '❌'}) | "
+        f"mean LPIPS={report.overall_lpips.mean:.4f} "
+        f"PSNR={report.overall_psnr.mean:.2f} dB SSIM={report.overall_ssim.mean:.4f}"
+    )
+    print(f"LPIPS 曲线：{curve}")
+    print(f"报告：{out_dir / 'rollout_report.json'}")
 
 
 def _parse_seed_range(text: str) -> list[int]:
@@ -313,23 +345,39 @@ def main(argv: list[str] | None = None) -> int:
             command.stage,
             run_dir,
             resume=command.resume,
+            init_from=command.init_from,
             overfit_seed=command.overfit_episode,
         )
         print(f"训练完成：{ckpt_path}")
         return 0
     if isinstance(command, SampleCommand):
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
-        outputs = sample_checkpoint(
-            command.checkpoint,
-            cfg,
-            seed=command.seed,
-            step=command.step,
-            drone_index=command.drone_index,
-            steps=command.steps,
-            out_dir=command.out,
-            use_ema=command.use_ema,
-            sample_seed=command.sample_seed,
-        )
+        if command.rollout_steps > 1:
+            outputs = sample_rollout_checkpoint(
+                command.checkpoint,
+                cfg,
+                seed=command.seed,
+                start_step=command.step,
+                drone_index=command.drone_index,
+                rollout_steps=command.rollout_steps,
+                steps=command.steps,
+                prev_noise_infer=command.prev_noise,
+                out_dir=command.out,
+                use_ema=command.use_ema,
+                sample_seed=command.sample_seed,
+            )
+        else:
+            outputs = sample_checkpoint(
+                command.checkpoint,
+                cfg,
+                seed=command.seed,
+                step=command.step,
+                drone_index=command.drone_index,
+                steps=command.steps,
+                out_dir=command.out,
+                use_ema=command.use_ema,
+                sample_seed=command.sample_seed,
+            )
         for name, path in outputs.items():
             print(f"{name}: {path}")
         return 0
@@ -338,6 +386,25 @@ def main(argv: list[str] | None = None) -> int:
         if (command.baseline is None) == (command.checkpoint is None):
             raise ValueError("eval 必须且只能指定 --baseline 或 --checkpoint 之一")
         seeds = _parse_seed_range(command.seeds) if command.seeds is not None else None
+        if command.rollout is not None:
+            if command.checkpoint is None:
+                raise ValueError("--rollout 仅支持与 --checkpoint 联用")
+            out_dir = Path(command.out) if command.out else Path("runs") / f"rollout_{Path(command.checkpoint).stem}"
+            rollout_report = evaluate_rollout(
+                command.checkpoint,
+                cfg,
+                split=command.split,
+                seeds=seeds,
+                out_dir=out_dir,
+                use_ema=command.use_ema,
+                steps=command.steps,
+                rollout_steps=command.rollout,
+                start_step=command.rollout_start,
+                prev_noise_infer=command.prev_noise,
+                max_trajectories=command.max_samples,
+            )
+            _print_rollout_report(rollout_report, out_dir)
+            return 0
         if command.baseline is not None:
             out_dir = Path(command.out) if command.out else Path("runs") / f"eval_{command.baseline}"
             eval_report = evaluate_copy_nearest_cam(

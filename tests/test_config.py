@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from rvz.config import Config, EncoderConfig, ModelConfig, SimConfig, TrainConfig, dump_config, load_config
+from rvz.config import Config, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig, dump_config, load_config
 
 
 def test_defaults_construct_without_file() -> None:
@@ -88,6 +88,14 @@ def test_dump_config_roundtrip_and_new_validations(tmp_path: Path) -> None:
         ModelConfig(dim=10, heads=3)
     with pytest.raises(ValueError, match=r"train\.ema"):
         TrainConfig(ema=1.0)
+    with pytest.raises(ValueError, match=r"train\.prev_noise_max"):
+        TrainConfig(prev_noise_max=1.5)
+    with pytest.raises(ValueError, match=r"train\.p_drop_prev"):
+        TrainConfig(p_drop_prev=1.0)
+    with pytest.raises(ValueError, match=r"eval\.rollout_steps"):
+        EvalConfig(rollout_steps=0)
+    with pytest.raises(ValueError, match=r"eval\.prev_noise_infer"):
+        EvalConfig(prev_noise_infer=-0.1)
 
 
 def test_scientific_notation_float_in_override_and_yaml(tmp_path: Path) -> None:

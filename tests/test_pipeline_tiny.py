@@ -8,8 +8,8 @@ import torch
 from fakes import DeterministicFakeEncoder
 from rvz.config import Config, DataConfig, EncoderConfig, ModelConfig, SimConfig, TrainConfig
 from rvz.data.features import cache_features, feature_cache_dir
-from rvz.evaluate.metrics import evaluate_checkpoint, evaluate_copy_nearest_cam
-from rvz.evaluate.report import sample_checkpoint
+from rvz.evaluate.metrics import evaluate_checkpoint, evaluate_copy_nearest_cam, evaluate_rollout
+from rvz.evaluate.report import sample_checkpoint, sample_rollout_checkpoint
 from rvz.sim.record import generate_many
 from rvz.train.loop import run as run_train
 
@@ -22,7 +22,7 @@ def test_pipeline_tiny_sim_cache_regress_eval(tmp_path: Path) -> None:
     """串联 sim.record → data.features → data.dataset → train(regress) → evaluate 全链路。"""
     raw_dir = tmp_path / "raw"
     feats_root = tmp_path / "feats"
-    sim_cfg = SimConfig(robot_res=48, drone_res=32, steps=3, n_drones=2, max_resamples=30)
+    sim_cfg = SimConfig(robot_res=48, drone_res=32, steps=4, n_drones=2, max_resamples=30)
     enc_cfg = EncoderConfig(id="fake/dinov3-tiny", res=32)
     cfg = Config(
         sim=sim_cfg,
@@ -108,3 +108,60 @@ def test_pipeline_tiny_sim_cache_regress_eval(tmp_path: Path) -> None:
     assert fm_report.name == "fm" and fm_report.sample_steps == 2
     assert fm_report.num_samples == (sim_cfg.steps - 1) * sim_cfg.n_drones
     assert all(math.isfinite(v) for v in (fm_report.lpips.mean, fm_report.psnr.mean, fm_report.ssim.mean))
+
+    # 6. 从 fm 热启动跑 2 步 fm_rec 训练 → 3 步滚动评估（fm vs fm_rec）→ 导出滚动对比条带图。
+    rec_run_dir = tmp_path / "runs" / "fm_rec_tiny"
+    rec_ckpt = run_train(
+        cfg,
+        "fm_rec",
+        rec_run_dir,
+        init_from=fm_ckpt,
+        lpips_fn=_mock_lpips,
+        device=torch.device("cpu"),
+    )
+    assert rec_ckpt.exists()
+    rec_payload = torch.load(rec_ckpt, map_location="cpu", weights_only=True)
+    assert rec_payload["stage"] == "fm_rec" and rec_payload["model_meta"]["use_prev"] is True
+
+    fm_rollout = evaluate_rollout(
+        fm_ckpt,
+        cfg,
+        split="val",
+        out_dir=tmp_path / "runs" / "rollout_fm",
+        steps=2,
+        rollout_steps=3,
+        start_step=1,
+        lpips_metric=_mock_lpips,
+        device=torch.device("cpu"),
+    )
+    rec_rollout = evaluate_rollout(
+        rec_ckpt,
+        cfg,
+        split="val",
+        out_dir=tmp_path / "runs" / "rollout_fm_rec",
+        steps=2,
+        rollout_steps=3,
+        start_step=1,
+        prev_noise_infer=0.15,
+        lpips_metric=_mock_lpips,
+        device=torch.device("cpu"),
+    )
+    assert fm_rollout.name == "fm" and fm_rollout.prev_noise_infer is None
+    assert rec_rollout.name == "fm_rec" and rec_rollout.prev_noise_infer == 0.15
+    assert len(rec_rollout.per_step) == 3 and rec_rollout.num_trajectories == sim_cfg.n_drones
+    assert math.isfinite(rec_rollout.drift_ratio)
+    assert (tmp_path / "runs" / "rollout_fm_rec" / "rollout_report.json").exists()
+
+    strip_out = sample_rollout_checkpoint(
+        rec_ckpt,
+        cfg,
+        seed=10000,
+        start_step=1,
+        drone_index=0,
+        rollout_steps=3,
+        steps=2,
+        out_dir=tmp_path / "runs" / "sample_rollout_fm_rec",
+        lpips_metric=_mock_lpips,
+        device=torch.device("cpu"),
+    )
+    assert strip_out["strip"].exists() and strip_out["metrics"].exists()

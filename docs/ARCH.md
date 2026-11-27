@@ -332,11 +332,13 @@ class Sample:
     K_tgt: Tensor                 # (3, 3)
     tgt_rgb: Tensor               # (3, Hd, Wd)  [-1, 1]
     prev_rgb: Tensor              # (3, Hd, Wd)  [-1, 1]，同一台无人机的 t-1 图像
+    prev_T: Tensor                # (4, 4)  同一台无人机 t-1 时刻相机 → 目标时刻 t Base 系（M4）
     meta: dict[str, int]          # seed, t, m
 @dataclass(frozen=True)
 class SampleBatch: ...            # 批维度堆叠容器，含 .to(device) 与形状校验
 def collate_samples(samples) -> SampleBatch
 class EpisodeDataset(torch.utils.data.Dataset):
+    def trajectories(self) -> list[tuple[int, int, int]]              # (seed, drone_index, num_steps)
     def find_index(self, seed: int, step: int, drone_index: int) -> int
 def make_dataset(cfg, split="train", use_cache: bool = True, ...) -> EpisodeDataset
 ```
@@ -358,14 +360,16 @@ class RegressBaseline(nn.Module):
 # rays.py（M3）
 def plucker_rays_numpy(K, T_B_C, h, w, patch) -> np.ndarray           # (..., N_patch, 6) 纯 numpy 参考
 def plucker_rays(K, T_B_C, h, w, patch) -> Tensor                     # (..., N_patch, 6)，patch 中心像素
-# generator.py（M3）
+# generator.py（M3/M4）
+def add_prev_noise(prev, noise_level, *, generator=None) -> Tensor    # (1-s)*prev + s*eps，训练与滚动推理共用
 @dataclass(frozen=True)
-class GeneratorCondition: ctx_feats, rays_ctx, rays_tgt, prev=None
-def build_condition(ctx_feats, ctx_T_tgt, K_ctx, tgt_T, K_tgt, *, encoder_res, drone_res, tgt_patch, prev=None) -> GeneratorCondition
+class GeneratorCondition: ctx_feats, rays_ctx, rays_tgt, prev=None, rays_prev=None, prev_noise=None, prev_mask=None
+def build_condition(ctx_feats, ctx_T_tgt, K_ctx, tgt_T, K_tgt, *, encoder_res, drone_res, tgt_patch, prev=None, prev_T=None, prev_noise=None, prev_mask=None) -> GeneratorCondition
 def math_attention_ctx(enabled: bool = True) -> ContextManager[None]  # M5 JVP 数学注意力开关
 class Generator(nn.Module):
-    def forward(self, x_t, t, ctx_feats, rays_ctx, rays_tgt, *, r=None, prev=None, use_math_attn=None, dropout_generator=None) -> Tensor  # x_hat
-# sampler.py（M3）
+    def __init__(self, ..., use_prev: bool = False)                   # M3 checkpoint 默认 False 无缝兼容
+    def forward(self, x_t, t, ctx_feats, rays_ctx, rays_tgt, *, r=None, prev=None, rays_prev=None, prev_noise=None, prev_mask=None, use_math_attn=None, dropout_generator=None) -> Tensor  # x_hat
+# sampler.py（M3/M4）
 def sample(gen, cond, steps: int = 50, kind: Literal["fm", "meanflow"] = "fm", generator=None) -> Tensor
 ```
 
@@ -373,11 +377,11 @@ def sample(gen, cond, steps: int = 50, kind: Literal["fm", "meanflow"] = "fm", g
 
 ```
 x_t (B,3,128,128) ── patchify(8) ──► (B,256,192) ─ Linear→512 ─ + pos + ray_embed(tgt) ──┐
-prev (B,3,128,128) ─ 同上 ─► prev tokens (B,256,512)（M4 实现；M3 为 None）               │
-ctx feats (B,2,4,N,768) ─ Linear→512 ─ + ray_embed(ctx) + cam/time emb ─► (B,≤512,512)   │
+prev (B,3,128,128) ─ patchify(8) ─ Linear→512 + pos + ray_embed(prev) + noise_emb (M4) ──┼─► Cross-Attn KV (≤768)
+ctx feats (B,2,4,N,768) ─ Linear→512 ─ + ray_embed(ctx) + cam/time emb ─► (B,≤512,512) ──┘
 t / (r,t) ─ sinusoidal ─ t_mlp + dt_mlp(t-r) ─► c (B,512)  → AdaLN 调制                   │
                                                                                          ▼
-          [ DiT block × depth ]  self-attn(QK-Norm) → cross-attn(ctx, QK-Norm) → MLP （AdaLN-Zero）
+          [ DiT block × depth ]  self-attn(QK-Norm) → cross-attn(ctx+prev, QK-Norm) → MLP （AdaLN-Zero）
                                                                                          │
           Linear → (B,256,192) ─ unpatchify ─► x_hat (B,3,128,128)    # x-prediction
 ```
@@ -390,13 +394,14 @@ t / (r,t) ─ sinusoidal ─ t_mlp + dt_mlp(t-r) ─► c (B,512)  → AdaLN 调
 # losses.py
 class LpipsLoss(nn.Module)                                            # 显式关闭外层 autocast，保持 VGG fp32
 def sample_fm_inputs(x1, *, generator=None) -> tuple[Tensor, Tensor]  # 线性插值构造 (x_t, t)
+def sample_prev_condition(prev_rgb, *, noise_max, p_drop_prev, generator=None) -> tuple[Tensor, Tensor, Tensor]  # M4
 def x_prediction_loss_breakdown(x_hat, x1, *, lpips_fn=None, lpips_weight=0.0) -> tuple[Tensor, float, float]
 def loss_regress(x_hat, x1, ...) -> Tensor
-def loss_fm(gen, x1, cond, ...) -> Tensor                             # x 空间 MSE + λ·LPIPS
+def loss_fm(gen, x1, cond, ...) -> Tensor                             # x 空间 MSE + λ·LPIPS（fm / fm_rec 共用）
 def loss_meanflow(gen, batch, variant: Literal["pmf", "emf"], ...) -> Tensor  # （M5）
 def loss_aux_cross_cam(...) -> Tensor                                 # （M6）
 # loop.py
-def run(cfg: Config, stage: Literal["regress", "fm"], run_dir: Path, *, resume=False, overfit_seed=None, ...) -> Path
+def run(cfg: Config, stage: Literal["regress", "fm", "fm_rec"], run_dir: Path, *, resume=False, init_from=None, overfit_seed=None, ...) -> Path
 ```
 - `loop.py` 负责：构建模型/数据、优化器、EMA、AMP（模型前向走 `device.autocast_ctx`，损失在上下文外以 fp32 计算）、日志、checkpoint、resume。
 - 阶段差异只体现在"用哪个损失 + 哪些条件被启用"，循环本身不分叉。
@@ -410,13 +415,16 @@ def to_unit_range(images: Tensor) -> Tensor
 def lpips_score(a, b, *, metric=None) -> Tensor;  def psnr(a, b) -> Tensor;  def ssim(a, b) -> Tensor
 def baseline_copy_nearest_cam(sample: Sample) -> Tensor
 def load_checkpoint_model(checkpoint_path, *, use_ema=True, device=None) -> tuple[str, EvalModel, bool]
-def predict_batch(stage, model, batch, *, steps=50, limit=None, generator=None) -> Tensor
+def predict_batch(stage, model, batch, *, steps=50, limit=None, generator=None, prev=None, prev_noise=None, prev_mask=None) -> Tensor
+def rollout_trajectories_batch(stage, model, dataset, trajectories, *, start_step, rollout_steps, steps, prev_noise_infer, device, generator=None) -> list[tuple[Tensor, Tensor]]
 def evaluate_copy_nearest_cam(cfg, *, split="val", ...) -> EvalReport
 def evaluate_checkpoint(checkpoint_path, cfg, *, split="val", use_ema=True, steps=50, ...) -> EvalReport
+def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, start_step=1, prev_noise_infer=None, ...) -> RolloutReport  # （M4）
 def bucketize(meta, T_tgt) -> dict[str, str]        # 距离/高度/转弯角速度/弹簧臂与遮挡状态（M7）
 def measure_latency(gen, cond, steps, device, warmup=10, iters=50) -> dict  # （M5）
-# report.py（M3 对比图导出，M7 扩展汇总报告）
+# report.py（M3 单步对比图、M4 滚动条带图，M7 扩展汇总报告）
 def sample_checkpoint(checkpoint_path, cfg, *, seed, step=1, drone_index=0, steps=50, out_dir=..., ...) -> dict[str, Path]
+def sample_rollout_checkpoint(checkpoint_path, cfg, *, seed, start_step=1, drone_index=0, rollout_steps=10, steps=50, ...) -> dict[str, Path]  # （M4）
 def build_report(results, out_dir) -> None           # report.json + 对比图（M7）
 ```
 

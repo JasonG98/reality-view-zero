@@ -103,6 +103,7 @@ def test_copy_nearest_cam_picks_smallest_optical_axis_angle(
         K_tgt=torch.eye(3),
         tgt_rgb=torch.zeros(3, 24, 24),
         prev_rgb=torch.zeros(3, 24, 24),
+        prev_T=torch.eye(4),
         meta={"seed": 0, "t": 1, "m": 0},
     )
     out = baseline_copy_nearest_cam(sample)

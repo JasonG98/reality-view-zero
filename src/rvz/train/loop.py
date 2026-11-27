@@ -21,12 +21,19 @@ from rvz.data.dataset import SampleBatch, collate_samples, make_dataset
 from rvz.device import autocast_ctx, get_device, seed_everything
 from rvz.models.generator import Generator, build_condition
 from rvz.models.regress import RegressBaseline
-from rvz.train.losses import LpipsFn, LpipsLoss, sample_fm_inputs, x_prediction_loss_breakdown
+from rvz.train.losses import (
+    LpipsFn,
+    LpipsLoss,
+    sample_fm_inputs,
+    sample_prev_condition,
+    x_prediction_loss_breakdown,
+)
 
 logger = logging.getLogger(__name__)
 
-StageName = Literal["regress", "fm"]
+StageName = Literal["regress", "fm", "fm_rec"]
 TrainModel = RegressBaseline | Generator
+_INIT_ARCH_KEYS = ("feat_dim", "num_ctx_patches", "encoder_res", "drone_res", "patch", "dim", "depth", "heads")
 CheckpointValue = (
     None | bool | int | float | str | torch.Tensor | list["CheckpointValue"] | dict[str, "CheckpointValue"]
 )
@@ -96,7 +103,7 @@ def _build_stage_model(stage: StageName, cfg: Config, *, feat_dim: int, num_patc
             dim=cfg.model.dim,
             heads=cfg.model.heads,
         )
-    if stage == "fm":
+    if stage in ("fm", "fm_rec"):
         return Generator(
             feat_dim=feat_dim,
             num_ctx_patches=num_patches,
@@ -107,8 +114,39 @@ def _build_stage_model(stage: StageName, cfg: Config, *, feat_dim: int, num_patc
             depth=cfg.model.depth,
             heads=cfg.model.heads,
             p_drop=cfg.model.p_drop,
+            use_prev=(stage == "fm_rec"),
         )
-    raise ValueError(f"当前里程碑仅支持 stage='regress' 或 'fm'，收到：{stage!r}")
+    raise ValueError(f"当前里程碑仅支持 stage='regress'/'fm'/'fm_rec'，收到：{stage!r}")
+
+
+def _init_model_from_checkpoint(model: TrainModel, init_from: str | Path) -> None:
+    """从已有 checkpoint 热启动权重（优先使用 EMA），严格校验架构一致且只允许新增 prev_* 键缺失。"""
+    source_path = Path(init_from)
+    if not source_path.exists():
+        raise FileNotFoundError(f"init_from checkpoint 不存在：{source_path}")
+    checkpoint = torch.load(source_path, map_location="cpu", weights_only=True)
+    source_stage = str(checkpoint["stage"])
+    if not isinstance(model, Generator) or source_stage not in ("fm", "fm_rec"):
+        raise ValueError(f"init_from 仅支持 Generator 阶段间热启动，源 stage={source_stage!r}")
+    source_meta = checkpoint["model_meta"]
+    target_meta = model.model_meta()
+    mismatched = [k for k in _INIT_ARCH_KEYS if source_meta.get(k) != target_meta.get(k)]
+    if mismatched:
+        raise ValueError(f"init_from 架构不匹配：{mismatched}")
+    weights = checkpoint["ema"] if checkpoint["ema"] is not None else checkpoint["model"]
+    incompatible = model.load_state_dict(weights, strict=False)
+    if incompatible.unexpected_keys:
+        raise ValueError(f"init_from 存在多余权重键：{incompatible.unexpected_keys}")
+    bad_missing = [k for k in incompatible.missing_keys if not k.startswith("prev_")]
+    if bad_missing:
+        raise ValueError(f"init_from 缺少非递归权重键：{bad_missing}")
+    logger.info(
+        "从 %s（stage=%s, step=%s）热启动，新初始化递归参数 %d 个",
+        source_path,
+        source_stage,
+        checkpoint["step"],
+        len(incompatible.missing_keys),
+    )
 
 
 def run(
@@ -117,13 +155,16 @@ def run(
     run_dir: str | Path,
     *,
     resume: bool = False,
+    init_from: str | Path | None = None,
     overfit_seed: int | None = None,
     lpips_fn: LpipsFn | None = None,
     device: torch.device | None = None,
 ) -> Path:
     """运行指定阶段训练，写入 config.yaml、log.jsonl 与 ckpt/latest.pt。"""
-    if stage not in ("regress", "fm"):
-        raise ValueError(f"当前里程碑仅支持 stage='regress' 或 'fm'，收到：{stage!r}")
+    if stage not in ("regress", "fm", "fm_rec"):
+        raise ValueError(f"当前里程碑仅支持 stage='regress'/'fm'/'fm_rec'，收到：{stage!r}")
+    if resume and init_from is not None:
+        raise ValueError("resume 与 init_from 不能同时指定")
 
     run_path = Path(run_dir)
     ckpt_dir = run_path / "ckpt"
@@ -143,7 +184,10 @@ def run(
         cfg,
         feat_dim=dataset.manifest.embed_dim,
         num_patches=dataset.manifest.num_patches,
-    ).to(target_device)
+    )
+    if init_from is not None:
+        _init_model_from_checkpoint(model, init_from)
+    model = model.to(target_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr)
     ema = ExponentialMovingAverage(model, cfg.train.ema) if cfg.train.ema > 0.0 else None
 
@@ -197,6 +241,18 @@ def run(
                 pred = model(batch.ctx_feats, batch.ctx_T_tgt, batch.tgt_T, batch.K_tgt)
         else:
             assert isinstance(model, Generator)
+            prev_noisy: torch.Tensor | None = None
+            prev_T: torch.Tensor | None = None
+            prev_noise: torch.Tensor | None = None
+            prev_mask: torch.Tensor | None = None
+            if stage == "fm_rec":
+                prev_noisy, prev_noise, prev_mask = sample_prev_condition(
+                    batch.prev_rgb,
+                    noise_max=cfg.train.prev_noise_max,
+                    p_drop_prev=cfg.train.p_drop_prev,
+                    generator=noise_gen,
+                )
+                prev_T = batch.prev_T
             cond = build_condition(
                 batch.ctx_feats,
                 batch.ctx_T_tgt,
@@ -206,10 +262,24 @@ def run(
                 encoder_res=cfg.encoder.res,
                 drone_res=cfg.sim.drone_res,
                 tgt_patch=cfg.model.patch,
+                prev=prev_noisy,
+                prev_T=prev_T,
+                prev_noise=prev_noise,
+                prev_mask=prev_mask,
             )
             x_t, t = sample_fm_inputs(batch.tgt_rgb, generator=noise_gen)
             with autocast_ctx(target_device):
-                pred = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt)
+                pred = model(
+                    x_t,
+                    t,
+                    cond.ctx_feats,
+                    cond.rays_ctx,
+                    cond.rays_tgt,
+                    prev=cond.prev,
+                    rays_prev=cond.rays_prev,
+                    prev_noise=cond.prev_noise,
+                    prev_mask=cond.prev_mask,
+                )
 
         # 损失在 autocast_ctx 外部按 fp32 计算，确保 MSE 与 VGG LPIPS 不被降回 bf16。
         loss, mse_val, lpips_val = x_prediction_loss_breakdown(

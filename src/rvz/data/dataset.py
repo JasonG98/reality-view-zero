@@ -37,6 +37,7 @@ class Sample:
     K_tgt: torch.Tensor  # (3, 3)
     tgt_rgb: torch.Tensor  # (3, Hd, Wd) [-1, 1]
     prev_rgb: torch.Tensor  # (3, Hd, Wd) [-1, 1] 同一台无人机的 t-1 图像
+    prev_T: torch.Tensor  # (4, 4) 同一台无人机 t-1 时刻相机 -> 目标时刻 t Base 系
     meta: dict[str, int]  # seed, t, m
 
     def __post_init__(self) -> None:
@@ -60,6 +61,7 @@ class Sample:
         assert self.prev_rgb.shape == self.tgt_rgb.shape, (
             f"prev_rgb 形状 {tuple(self.prev_rgb.shape)} 必须与 tgt_rgb {tuple(self.tgt_rgb.shape)} 一致"
         )
+        assert self.prev_T.shape == (4, 4), f"prev_T 形状应为 (4,4)，实际 {tuple(self.prev_T.shape)}"
 
 
 @dataclass(frozen=True)
@@ -74,12 +76,14 @@ class SampleBatch:
     K_tgt: torch.Tensor  # (B, 3, 3)
     tgt_rgb: torch.Tensor  # (B, 3, Hd, Wd) [-1, 1]
     prev_rgb: torch.Tensor  # (B, 3, Hd, Wd) [-1, 1]
+    prev_T: torch.Tensor  # (B, 4, 4)
     meta: list[dict[str, int]]
 
     def __post_init__(self) -> None:
         batch = self.tgt_rgb.shape[0]
         assert self.tgt_rgb.ndim == 4 and self.tgt_rgb.shape[1] == 3
         assert self.prev_rgb.shape == self.tgt_rgb.shape
+        assert self.prev_T.shape == (batch, 4, 4)
         assert self.ctx_T_tgt.shape == (batch, 2, 4, 4, 4)
         assert self.K_ctx.shape == (batch, 4, 3, 3)
         assert self.tgt_T.shape == (batch, 4, 4)
@@ -102,6 +106,7 @@ class SampleBatch:
             K_tgt=self.K_tgt.to(device),
             tgt_rgb=self.tgt_rgb.to(device),
             prev_rgb=self.prev_rgb.to(device),
+            prev_T=self.prev_T.to(device),
             meta=self.meta,
         )
 
@@ -120,6 +125,7 @@ def collate_samples(samples: Sequence[Sample]) -> SampleBatch:
         K_tgt=torch.stack([s.K_tgt for s in samples], dim=0),
         tgt_rgb=torch.stack([s.tgt_rgb for s in samples], dim=0),
         prev_rgb=torch.stack([s.prev_rgb for s in samples], dim=0),
+        prev_T=torch.stack([s.prev_T for s in samples], dim=0),
         meta=[s.meta for s in samples],
     )
 
@@ -214,6 +220,7 @@ class EpisodeDataset(Dataset[Sample]):
         discovered = discover_episodes(raw_dir, split=split, seeds=seeds)
         self._episodes: list[_EpisodeMeta] = []
         self._index: list[tuple[int, int, int]] = []
+        self._lookup: dict[tuple[int, int, int], int] = {}
         for ep_idx, (seed, npz_path) in enumerate(discovered):
             with np.load(npz_path, allow_pickle=False) as loaded:
                 episode = {name: loaded[name] for name in loaded.files}
@@ -259,6 +266,7 @@ class EpisodeDataset(Dataset[Sample]):
             )
             for t in range(1, num_steps):
                 for m in range(num_drones):
+                    self._lookup[(seed, t, m)] = len(self._index)
                     self._index.append((ep_idx, t, m))
 
         self._max_cached = max_cached_episodes
@@ -270,12 +278,16 @@ class EpisodeDataset(Dataset[Sample]):
     def seeds(self) -> list[int]:
         return [ep.seed for ep in self._episodes]
 
+    def trajectories(self) -> list[tuple[int, int, int]]:
+        """返回数据集中全部无人机轨迹 `(seed, drone_index, num_steps)`，供滚动评估按轨枚举。"""
+        return [(ep.seed, m, ep.num_steps) for ep in self._episodes for m in range(ep.num_drones)]
+
     def find_index(self, seed: int, step: int, drone_index: int) -> int:
         """定位指定 `(seed, step, drone_index)` 在数据集中的样本下标。"""
-        for idx, (ep_idx, t_val, m_val) in enumerate(self._index):
-            if self._episodes[ep_idx].seed == seed and t_val == step and m_val == drone_index:
-                return idx
-        raise ValueError(f"数据集中找不到 seed={seed}, step={step}, drone_index={drone_index}")
+        idx = self._lookup.get((seed, step, drone_index))
+        if idx is None:
+            raise ValueError(f"数据集中找不到 seed={seed}, step={step}, drone_index={drone_index}")
+        return idx
 
     def __len__(self) -> int:
         return len(self._index)
@@ -319,6 +331,7 @@ class EpisodeDataset(Dataset[Sample]):
         ctx_curr = ep.T_B_Crobot.copy()
         ctx_T_tgt = np.stack([ctx_prev, ctx_curr], axis=0)
         tgt_T = relative(ep.T_W_B[t], ep.T_W_Cdrone[t, m])
+        prev_T = relative(ep.T_W_B[t], ep.T_W_Cdrone[t - 1, m])
 
         ctx_feats: torch.Tensor | None = None
         ctx_rgb: torch.Tensor | None = None
@@ -338,6 +351,7 @@ class EpisodeDataset(Dataset[Sample]):
             K_tgt=torch.from_numpy(ep.K_drone.copy()),
             tgt_rgb=_uint8_to_minus_one_one(drone_rgb[t, m]),
             prev_rgb=_uint8_to_minus_one_one(drone_rgb[t - 1, m]),
+            prev_T=torch.from_numpy(prev_T),
             meta={"seed": ep.seed, "t": t, "m": m},
         )
 
