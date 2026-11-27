@@ -12,6 +12,7 @@ import yaml
 YamlValue = None | bool | int | float | str | list["YamlValue"] | dict[str, "YamlValue"]
 SCHEMA_VERSION = 2
 SceneName = Literal["small_warehouse"]
+MeanFlowVariant = Literal["pmf", "emf"]
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,13 @@ class TrainConfig:
     num_workers: int = 0
     prev_noise_max: float = 0.7  # M4 fm_rec 训练时上一步图像加噪强度上限（初值）
     p_drop_prev: float = 0.2  # M4 fm_rec 训练时随机丢弃 prev 条件的概率（对齐首步与防捷径）
+    meanflow_variant: MeanFlowVariant = "pmf"  # M5 MeanFlow 变体：pmf（JVP）或 emf（免 JVP，SPEC §6.2）
+    meanflow_flow_ratio: float = 0.5  # M5 r == t（标准 Flow Matching）样本比例（初值）
+    meanflow_t_eps: float = 0.05  # M5 起点时刻 t 上界边距（t <= 1 - t_eps），防止 1/(1-t) 数值奇异
+    meanflow_emf_alpha: float = 0.5  # M5 EMF 半群欧拉分割比例 s = t + alpha * (r - t) ∈ (t, r)
+    meanflow_adaptive_p: float = 1.0  # M5 自适应损失权重指数 p ∈ [0, 1]，抑制高频 JVP 离群尖峰
+    meanflow_adaptive_c: float = 0.05  # M5 自适应权重尺度常数 c > 0，使正常误差权重保持约 1.0
+    meanflow_use_prev: bool = False  # M5 meanflow 是否启用时间递归（默认 False 公平对标 fm 50 步）
 
     def __post_init__(self) -> None:
         if self.batch <= 0 or self.steps <= 0 or self.log_every <= 0 or self.save_every <= 0:
@@ -132,6 +140,20 @@ class TrainConfig:
             raise ValueError("train.prev_noise_max 必须在 [0, 1] 内")
         if not 0.0 <= self.p_drop_prev < 1.0:
             raise ValueError("train.p_drop_prev 必须在 [0, 1) 内")
+        if self.meanflow_variant not in get_args(MeanFlowVariant):
+            raise ValueError(f"train.meanflow_variant 必须为 pmf 或 emf：{self.meanflow_variant!r}")
+        if not 0.0 <= self.meanflow_flow_ratio < 1.0:
+            raise ValueError("train.meanflow_flow_ratio 必须在 [0, 1) 内")
+        if not 0.0 < self.meanflow_t_eps < 0.5:
+            raise ValueError("train.meanflow_t_eps 必须在 (0, 0.5) 内")
+        if not 0.0 < self.meanflow_emf_alpha < 1.0:
+            raise ValueError("train.meanflow_emf_alpha 必须在 (0, 1) 内")
+        if not 0.0 <= self.meanflow_adaptive_p <= 1.0:
+            raise ValueError("train.meanflow_adaptive_p 必须在 [0, 1] 内")
+        if self.meanflow_adaptive_c <= 0.0:
+            raise ValueError("train.meanflow_adaptive_c 必须为正数")
+        if not isinstance(self.meanflow_use_prev, bool):
+            raise ValueError(f"train.meanflow_use_prev 必须为布尔值：{self.meanflow_use_prev!r}")
 
 
 @dataclass(frozen=True)
@@ -143,6 +165,10 @@ class EvalConfig:
     prev_noise_infer: float = 0.15  # M4 滚动推理时对自身上一步预测施加的噪声强度（初值）
 
     def __post_init__(self) -> None:
+        if not self.steps or any(isinstance(s, bool) or not isinstance(s, int) or s <= 0 for s in self.steps):
+            raise ValueError("eval.steps 必须为非空正整数列表")
+        if self.warmup < 0 or self.iters <= 0:
+            raise ValueError("eval.warmup 必须非负，eval.iters 必须为正整数")
         if self.rollout_steps <= 0:
             raise ValueError("eval.rollout_steps 必须为正整数")
         if not 0.0 <= self.prev_noise_infer <= 1.0:

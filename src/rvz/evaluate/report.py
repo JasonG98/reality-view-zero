@@ -100,7 +100,7 @@ def sample_checkpoint(
     header_h = 36
     comparison = Image.new("RGB", (display_size * 4, display_size + header_h), (24, 24, 24))
     draw = ImageDraw.Draw(comparison)
-    pred_label = f"2. Pred ({stage}, {steps} steps)" if stage in ("fm", "fm_rec") else f"2. Pred ({stage})"
+    pred_label = f"2. Pred ({stage}, {steps} steps)" if stage in ("fm", "fm_rec", "meanflow") else f"2. Pred ({stage})"
     panels = (
         (f"1. Context 4 cams (seed={seed}, t={step})", context_img),
         (pred_label, pred_disp),
@@ -137,7 +137,7 @@ def sample_checkpoint(
         "seed": seed,
         "step": step,
         "drone_index": drone_index,
-        "sample_steps": steps if stage in ("fm", "fm_rec") else None,
+        "sample_steps": steps if stage in ("fm", "fm_rec", "meanflow") else None,
         "sample_seed": sample_seed,
         "lpips": round(lpips_val, 6),
         "psnr": round(psnr_val, 6),
@@ -172,8 +172,8 @@ def sample_rollout_checkpoint(
 
     target_device = device if device is not None else get_device()
     stage, model, using_ema = load_checkpoint_model(checkpoint_path, use_ema=use_ema, device=target_device)
-    if stage not in ("fm", "fm_rec") or not isinstance(model, Generator):
-        raise ValueError(f"滚动采样仅支持 fm 或 fm_rec checkpoint，收到 stage={stage!r}")
+    if stage not in ("fm", "fm_rec", "meanflow") or not isinstance(model, Generator):
+        raise ValueError(f"滚动采样仅支持 fm/fm_rec/meanflow checkpoint，收到 stage={stage!r}")
 
     dataset = make_dataset(cfg, split=None, use_cache=True, seeds=[seed])
     sample_gen = torch.Generator().manual_seed(sample_seed)
@@ -223,7 +223,7 @@ def sample_rollout_checkpoint(
     step1_lpips = float(per_step_records[0]["lpips"])
     step_k_lpips = float(per_step_records[-1]["lpips"])
     drift_ratio = round(step_k_lpips / max(step1_lpips, 1e-8), 6)
-    noise_desc = f"prev_noise={noise_infer:.2f}" if stage == "fm_rec" else "no_rec"
+    noise_desc = f"prev_noise={noise_infer:.2f}" if model.use_prev else "no_rec"
     end_step = start_step + rollout_steps - 1
     draw.text(
         (8, 6),
@@ -267,7 +267,7 @@ def sample_rollout_checkpoint(
         "drone_index": drone_index,
         "rollout_steps": rollout_steps,
         "sample_steps": steps,
-        "prev_noise_infer": noise_infer if stage == "fm_rec" else None,
+        "prev_noise_infer": noise_infer if model.use_prev else None,
         "sample_seed": sample_seed,
         "step1_lpips": step1_lpips,
         "stepK_lpips": step_k_lpips,

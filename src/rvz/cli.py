@@ -18,10 +18,12 @@ from rvz.data.dataset import SplitName
 from rvz.data.features import cache_features, feature_cache_dir
 from rvz.data.viz import viz_episode
 from rvz.doctor import run_doctor  # 须晚于 MUJOCO_GL 设置
+from rvz.evaluate.bench import BenchKind, BenchReport, benchmark_latency
 from rvz.evaluate.metrics import (
     EvalReport,
     RolloutReport,
     evaluate_checkpoint,
+    evaluate_checkpoint_multi_steps,
     evaluate_copy_nearest_cam,
     evaluate_rollout,
 )
@@ -149,11 +151,11 @@ class TrainCommand:
     """统一训练入口（SPEC §6、§9）。
 
     Args:
-        stage: 训练阶段（regress / fm / fm_rec）。
+        stage: 训练阶段（regress / fm / fm_rec / meanflow）。
         run: 运行名或目录（单个名称自动写入 runs/<name>）。
         config: YAML 配置路径。
         resume: 从 <run_dir>/ckpt/latest.pt 恢复训练。
-        init_from: 可选热启动源 checkpoint（如由 fm 热启动 fm_rec，与 resume 互斥）。
+        init_from: 可选热启动源 checkpoint（如由 fm 热启动 fm_rec 或 meanflow，与 resume 互斥）。
         overfit_episode: 仅使用指定 seed 的单个 episode 训练。
         overrides: 覆盖配置项。
     """
@@ -218,7 +220,7 @@ class EvalCommand:
         seeds: 可选 half-open seed 范围 a:b，覆盖 split。
         out: 报告输出目录，缺省为 runs/eval_<name>。
         use_ema: 评估 checkpoint 时优先使用 EMA 权重。
-        steps: fm / fm_rec 采样步数（默认 50）。
+        steps: 采样步数，支持单值（如 50）或逗号分隔多步（如 1,2,4,50，仅非 rollout 模式）。
         rollout: 若指定则运行 K 步滚动漂移评估（SPEC §7.4，例如 --rollout 10）。
         rollout_start: 滚动评估起始时刻下标（默认 1）。
         prev_noise: 滚动评估时对上一步预测施加的噪声强度，缺省用 eval.prev_noise_infer。
@@ -233,11 +235,43 @@ class EvalCommand:
     seeds: str | None = None
     out: str | None = None
     use_ema: bool = True
-    steps: int = 50
+    steps: str = "50"
     rollout: int | None = None
     rollout_start: int = 1
     prev_noise: float | None = None
     max_samples: int | None = None
+    overrides: Annotated[
+        tyro.conf.UseAppendAction[list[str]],
+        tyro.conf.arg(name="set", metavar="a.b.c=value"),
+    ] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class BenchCommand:
+    """延迟与显存基准测试（SPEC §7.5：batch=1、warmup 10、iters 50、1/2/4/50 步）。
+
+    Args:
+        config: YAML 配置路径。
+        checkpoint: 可选 Generator checkpoint；缺省按 config 构造同规模模型测速。
+        steps: 逗号分隔采样步数（如 1,2,4,50）；缺省使用 eval.steps。
+        kind: 采样器类型（auto / fm / meanflow）。
+        use_prev: 可选覆盖是否启用时间递归条件（仅无 checkpoint 或兼容模型时有效）。
+        warmup: 预热次数，缺省使用 eval.warmup（10）。
+        iters: 正式计时次数，缺省使用 eval.iters（50）。
+        use_ema: 加载 checkpoint 时优先使用 EMA 权重。
+        out: 报告输出目录，缺省为 runs/bench。
+        overrides: 覆盖配置项。
+    """
+
+    config: str | None = None
+    checkpoint: str | None = None
+    steps: str | None = None
+    kind: BenchKind = "auto"
+    use_prev: bool | None = None
+    warmup: int | None = None
+    iters: int | None = None
+    use_ema: bool = True
+    out: str | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
         tyro.conf.arg(name="set", metavar="a.b.c=value"),
@@ -279,6 +313,38 @@ def _print_rollout_report(report: RolloutReport, out_dir: Path) -> None:
     print(f"报告：{out_dir / 'rollout_report.json'}")
 
 
+def _print_bench_report(report: BenchReport, out_dir: Path) -> None:
+    print(
+        f"[bench {report.stage}] {report.platform} | {report.device_name} ({report.device}) | "
+        f"params={report.params:,} | batch={report.batch_size} warmup={report.warmup} iters={report.iters}"
+    )
+    for item in report.results:
+        mem_part = f" | peak_mem={item.peak_memory_mb:.1f} MiB" if item.peak_memory_mb is not None else ""
+        print(
+            f"  steps={item.steps:<2d} ({item.kind}): "
+            f"{item.mean_ms:.2f}±{item.std_ms:.2f} ms (p50={item.p50_ms:.2f}, p95={item.p95_ms:.2f}) | "
+            f"{item.fps:.2f} fps{mem_part}"
+        )
+    print(f"报告：{out_dir / f'bench_{sys.platform}.json'}")
+
+
+def _parse_steps_arg(text: str) -> list[int]:
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    if not parts:
+        raise ValueError(f"steps 不能为空：{text!r}")
+    parsed: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as exc:
+            raise ValueError(f"steps 应为正整数或逗号分隔正整数列表：{text!r}") from exc
+        if value <= 0:
+            raise ValueError(f"steps 必须为正整数：{text!r}")
+        if value not in parsed:
+            parsed.append(value)
+    return parsed
+
+
 def _parse_seed_range(text: str) -> list[int]:
     try:
         start_text, stop_text = text.split(":")
@@ -308,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
             "train": TrainCommand,
             "sample": SampleCommand,
             "eval": EvalCommand,
+            "bench": BenchCommand,
         },
         prog="rvz",
         description="reality-view-zero：多视角相机 → 无人机视角生成",
@@ -381,14 +448,34 @@ def main(argv: list[str] | None = None) -> int:
         for name, path in outputs.items():
             print(f"{name}: {path}")
         return 0
+    if isinstance(command, BenchCommand):
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
+        steps_list = _parse_steps_arg(command.steps) if command.steps is not None else None
+        out_dir = Path(command.out) if command.out else Path("runs") / "bench"
+        bench_report = benchmark_latency(
+            cfg,
+            checkpoint_path=command.checkpoint,
+            steps_list=steps_list,
+            kind=command.kind,
+            use_prev=command.use_prev,
+            warmup=command.warmup,
+            iters=command.iters,
+            use_ema=command.use_ema,
+            out_dir=out_dir,
+        )
+        _print_bench_report(bench_report, out_dir)
+        return 0
     if isinstance(command, EvalCommand):
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
         if (command.baseline is None) == (command.checkpoint is None):
             raise ValueError("eval 必须且只能指定 --baseline 或 --checkpoint 之一")
         seeds = _parse_seed_range(command.seeds) if command.seeds is not None else None
+        steps_list = _parse_steps_arg(command.steps)
         if command.rollout is not None:
             if command.checkpoint is None:
                 raise ValueError("--rollout 仅支持与 --checkpoint 联用")
+            if len(steps_list) != 1:
+                raise ValueError("--rollout 仅支持单一采样步数 --steps N")
             out_dir = Path(command.out) if command.out else Path("runs") / f"rollout_{Path(command.checkpoint).stem}"
             rollout_report = evaluate_rollout(
                 command.checkpoint,
@@ -397,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
                 seeds=seeds,
                 out_dir=out_dir,
                 use_ema=command.use_ema,
-                steps=command.steps,
+                steps=steps_list[0],
                 rollout_steps=command.rollout,
                 start_step=command.rollout_start,
                 prev_noise_infer=command.prev_noise,
@@ -414,9 +501,11 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=out_dir,
                 max_samples=command.max_samples,
             )
-        else:
-            assert command.checkpoint is not None
-            out_dir = Path(command.out) if command.out else Path("runs") / f"eval_{Path(command.checkpoint).stem}"
+            _print_eval_report(eval_report, out_dir)
+            return 0
+        assert command.checkpoint is not None
+        out_dir = Path(command.out) if command.out else Path("runs") / f"eval_{Path(command.checkpoint).stem}"
+        if len(steps_list) == 1:
             eval_report = evaluate_checkpoint(
                 command.checkpoint,
                 cfg,
@@ -424,10 +513,30 @@ def main(argv: list[str] | None = None) -> int:
                 seeds=seeds,
                 out_dir=out_dir,
                 use_ema=command.use_ema,
-                steps=command.steps,
+                steps=steps_list[0],
                 max_samples=command.max_samples,
             )
-        _print_eval_report(eval_report, out_dir)
+            _print_eval_report(eval_report, out_dir)
+        else:
+            reports = evaluate_checkpoint_multi_steps(
+                command.checkpoint,
+                cfg,
+                steps_list=steps_list,
+                split=command.split,
+                seeds=seeds,
+                out_dir=out_dir,
+                use_ema=command.use_ema,
+                max_samples=command.max_samples,
+            )
+            for rep in reports:
+                step_tag = rep.sample_steps if rep.sample_steps is not None else 0
+                print(
+                    f"[{rep.name} steps={step_tag}] split={rep.split} n={rep.num_samples} | "
+                    f"LPIPS={rep.lpips.mean:.4f}±{rep.lpips.std:.4f} | "
+                    f"PSNR={rep.psnr.mean:.2f}±{rep.psnr.std:.2f} dB | "
+                    f"SSIM={rep.ssim.mean:.4f}±{rep.ssim.std:.4f}"
+                )
+            print(f"汇总报告：{out_dir / 'report.json'}")
         return 0
     assert isinstance(command, VizEpisodeCommand)
     outputs = viz_episode(command.episode, command.out, step=command.step, drone_index=command.drone_index)

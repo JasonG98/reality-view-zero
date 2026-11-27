@@ -8,7 +8,13 @@ import torch
 from fakes import DeterministicFakeEncoder
 from rvz.config import Config, DataConfig, EncoderConfig, ModelConfig, SimConfig, TrainConfig
 from rvz.data.features import cache_features, feature_cache_dir
-from rvz.evaluate.metrics import evaluate_checkpoint, evaluate_copy_nearest_cam, evaluate_rollout
+from rvz.evaluate.bench import benchmark_latency
+from rvz.evaluate.metrics import (
+    evaluate_checkpoint,
+    evaluate_checkpoint_multi_steps,
+    evaluate_copy_nearest_cam,
+    evaluate_rollout,
+)
 from rvz.evaluate.report import sample_checkpoint, sample_rollout_checkpoint
 from rvz.sim.record import generate_many
 from rvz.train.loop import run as run_train
@@ -165,3 +171,74 @@ def test_pipeline_tiny_sim_cache_regress_eval(tmp_path: Path) -> None:
         device=torch.device("cpu"),
     )
     assert strip_out["strip"].exists() and strip_out["metrics"].exists()
+
+    # 7. 从 fm 热启动跑 2 步 meanflow（pmf 与 emf）→ 多步评估（1, 2 步）→ 少步采样 → bench 测速。
+    for variant in ("pmf", "emf"):
+        mf_cfg = Config(
+            sim=cfg.sim,
+            data=cfg.data,
+            encoder=cfg.encoder,
+            model=cfg.model,
+            train=TrainConfig(
+                batch=2,
+                lr=1e-2,
+                ema=0.9,
+                seed=0,
+                steps=2,
+                log_every=1,
+                save_every=2,
+                lpips_weight=0.1,
+                meanflow_variant=variant,  # type: ignore[arg-type]
+            ),
+        )
+        mf_ckpt = run_train(
+            mf_cfg,
+            "meanflow",
+            tmp_path / "runs" / f"mf_{variant}",
+            init_from=fm_ckpt,
+            lpips_fn=_mock_lpips,
+            device=torch.device("cpu"),
+        )
+        assert mf_ckpt.exists()
+        mf_payload = torch.load(mf_ckpt, map_location="cpu", weights_only=True)
+        assert mf_payload["stage"] == "meanflow" and mf_payload["meanflow_variant"] == variant
+
+    mf_pmf_ckpt = tmp_path / "runs" / "mf_pmf" / "ckpt" / "latest.pt"
+    mf_eval_dir = tmp_path / "runs" / "eval_mf_multi"
+    mf_reports = evaluate_checkpoint_multi_steps(
+        mf_pmf_ckpt,
+        cfg,
+        steps_list=[1, 2],
+        split="val",
+        out_dir=mf_eval_dir,
+        lpips_metric=_mock_lpips,
+        device=torch.device("cpu"),
+    )
+    assert [rep.sample_steps for rep in mf_reports] == [1, 2]
+    assert all(rep.name == "meanflow" and math.isfinite(rep.lpips.mean) for rep in mf_reports)
+    assert (mf_eval_dir / "report.json").exists()
+    assert (mf_eval_dir / "report_steps_1.json").exists() and (mf_eval_dir / "report_steps_2.json").exists()
+
+    mf_sample = sample_checkpoint(
+        mf_pmf_ckpt,
+        cfg,
+        seed=10000,
+        step=1,
+        drone_index=0,
+        steps=2,
+        out_dir=tmp_path / "runs" / "sample_mf",
+        lpips_metric=_mock_lpips,
+        device=torch.device("cpu"),
+    )
+    assert mf_sample["comparison"].exists()
+
+    bench_rep = benchmark_latency(
+        cfg,
+        checkpoint_path=mf_pmf_ckpt,
+        steps_list=[1, 2],
+        warmup=1,
+        iters=2,
+        out_dir=tmp_path / "runs" / "bench_mf",
+        device=torch.device("cpu"),
+    )
+    assert bench_rep.stage == "meanflow" and [item.steps for item in bench_rep.results] == [1, 2]

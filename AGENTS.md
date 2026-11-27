@@ -48,7 +48,7 @@ reality-view-zero（rvz）：在 MuJoCo 仿真里，用小车 4 路相机的帧�
 
 - 做完整个里程碑再停，不做完第一版就等确认；未命中上述问人情形时，先自行排查和尝试。
 - 里程碑交付物必须可通过 CLI 使用；门槛结果写入 `runs/gates/G<n>_<platform>.json`，包含指标、是否通过和 git hash。
-- SPEC/ARCH 与代码保持一致，变更记入 SPEC §12.1。Mac（D0/tiny 配置）与 Linux（主线配置）都做最小验证；只涉及单一平台时在门槛文件说明。
+- SPEC/ARCH 与代码保持一致，变更记入 SPEC §12.1。当前按用户要求暂停 Mac 侧测试，M5 及后续里程碑统一在 Linux（主线配置）完成开发、验证与验收；仍保持设备无关代码与 `mac_debug.yaml` 兼容，单平台验证在门槛文件中注明。
 - 默认测试使用假编码器和合成数据，不联网，可直接运行并修复本次改动引起的失败，不必逐步确认。lpips 在默认测试里 mock；真实 DINOv3 前向和单 episode 过拟合标 `slow`，MPS/CUDA 相关标 `gpu`；每个 bug 修复附回归测试。
 
 ```bash

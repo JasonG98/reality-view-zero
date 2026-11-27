@@ -7,7 +7,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from rvz.models.generator import Generator, GeneratorCondition, add_prev_noise
+from rvz.config import MeanFlowVariant
+from rvz.device import autocast_ctx
+from rvz.models.generator import Generator, GeneratorCondition, add_prev_noise, math_attention_ctx
 
 
 class LpipsFn(Protocol):
@@ -155,4 +157,288 @@ def loss_fm(
         prev_mask=cond.prev_mask,
     )
     total, _, _ = x_prediction_loss_breakdown(x_hat, x1, lpips_fn=lpips_fn, lpips_weight=lpips_weight)
+    return total
+
+
+def _rand_on_device(
+    shape: tuple[int, ...],
+    *,
+    device: torch.device,
+    generator: torch.Generator | None,
+) -> torch.Tensor:
+    if generator is not None and generator.device != device:
+        return torch.rand(shape, generator=generator, device=generator.device, dtype=torch.float32).to(device)
+    return torch.rand(shape, generator=generator, device=device, dtype=torch.float32)
+
+
+def _randn_on_device(
+    shape: tuple[int, ...],
+    *,
+    device: torch.device,
+    generator: torch.Generator | None,
+) -> torch.Tensor:
+    if generator is not None and generator.device != device:
+        return torch.randn(shape, generator=generator, device=generator.device, dtype=torch.float32).to(device)
+    return torch.randn(shape, generator=generator, device=device, dtype=torch.float32)
+
+
+def sample_meanflow_times(
+    batch: int,
+    device: torch.device,
+    *,
+    flow_ratio: float = 0.5,
+    t_eps: float = 0.05,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """采样 MeanFlow 区间起点 `t` 与终点 `r`，满足 `0 <= t <= r <= 1` 且 `t <= 1 - t_eps`。"""
+    if batch <= 0:
+        raise ValueError(f"batch 必须为正整数：{batch}")
+    if not 0.0 <= flow_ratio < 1.0:
+        raise ValueError(f"flow_ratio 必须在 [0, 1) 内：{flow_ratio}")
+    if not 0.0 < t_eps < 0.5:
+        raise ValueError(f"t_eps 必须在 (0, 0.5) 内：{t_eps}")
+
+    t_max = 1.0 - t_eps
+    u1 = _rand_on_device((batch,), device=device, generator=generator)
+    u2 = _rand_on_device((batch,), device=device, generator=generator)
+    t_mf = torch.minimum(u1, u2) * t_max
+    r_mf = torch.maximum(u1, u2)
+
+    t_diag = _rand_on_device((batch,), device=device, generator=generator) * t_max
+    is_fm = _rand_on_device((batch,), device=device, generator=generator) < flow_ratio
+    t = torch.where(is_fm, t_diag, t_mf)
+    r = torch.where(is_fm, t_diag, r_mf)
+    return t, r
+
+
+def _slice_condition(cond: GeneratorCondition, mask: torch.Tensor) -> GeneratorCondition:
+    return GeneratorCondition(
+        ctx_feats=cond.ctx_feats[mask].float(),
+        rays_ctx=cond.rays_ctx[mask].float(),
+        rays_tgt=cond.rays_tgt[mask].float(),
+        prev=cond.prev[mask].float() if cond.prev is not None else None,
+        rays_prev=cond.rays_prev[mask].float() if cond.rays_prev is not None else None,
+        prev_noise=cond.prev_noise[mask].float() if cond.prev_noise is not None else None,
+        prev_mask=cond.prev_mask[mask] if cond.prev_mask is not None else None,
+    )
+
+
+def _estimate_du_dt_pmf(
+    gen: Generator,
+    x_sub: torch.Tensor,
+    t_sub: torch.Tensor,
+    r_sub: torch.Tensor,
+    v_sub: torch.Tensor,
+    cond_sub: GeneratorCondition,
+    cam_mask_sub: torch.Tensor | None,
+) -> torch.Tensor:
+    """pMF 路径：在 no_grad + fp32 + 数学注意力下用 torch.func.jvp 计算全导数 du/dt。"""
+    params_and_buffers: dict[str, torch.Tensor] = {
+        name: param.detach().float() for name, param in gen.named_parameters()
+    }
+    params_and_buffers.update({name: buf.detach() for name, buf in gen.named_buffers()})
+
+    def _u_fn(x_in: torch.Tensor, t_in: torch.Tensor) -> torch.Tensor:
+        x_hat_in: torch.Tensor = torch.func.functional_call(
+            gen,
+            params_and_buffers,
+            args=(x_in, t_in, cond_sub.ctx_feats, cond_sub.rays_ctx, cond_sub.rays_tgt),
+            kwargs={
+                "r": r_sub,
+                "prev": cond_sub.prev,
+                "rays_prev": cond_sub.rays_prev,
+                "prev_noise": cond_sub.prev_noise,
+                "prev_mask": cond_sub.prev_mask,
+                "use_math_attn": True,
+                "cam_mask": cam_mask_sub,
+            },
+        )
+        return (x_hat_in.float() - x_in.float()) / (1.0 - t_in.float()).view(-1, 1, 1, 1)
+
+    with torch.no_grad(), torch.amp.autocast(device_type=x_sub.device.type, enabled=False), math_attention_ctx(True):
+        _, du_dt = torch.func.jvp(
+            _u_fn,
+            (x_sub.float(), t_sub.float()),
+            (v_sub.float(), torch.ones_like(t_sub, dtype=torch.float32)),
+        )
+    return du_dt.detach()
+
+
+def _estimate_x_target_emf(
+    gen: Generator,
+    x1_sub: torch.Tensor,
+    noise_sub: torch.Tensor,
+    t_sub: torch.Tensor,
+    r_sub: torch.Tensor,
+    v_sub: torch.Tensor,
+    cond_sub: GeneratorCondition,
+    cam_mask_sub: torch.Tensor | None,
+    *,
+    emf_alpha: float,
+) -> tuple[torch.Tensor, float]:
+    """EMF 路径（免 JVP）：基于流映射半群恒等式用单步欧拉推进与凸组合构造像素空间 x_1 目标。"""
+    with torch.no_grad(), torch.amp.autocast(device_type=x1_sub.device.type, enabled=False):
+        x1_f = x1_sub.float()
+        noise_f = noise_sub.float()
+        t_f = t_sub.float()
+        r_f = r_sub.float()
+        v_f = v_sub.float()
+
+        # 取中间时刻 s = t + alpha * (r - t) ∈ (t, r)；由线性插值路径，欧拉步 x_t + (s - t) * v_c 精确等于 x_s。
+        s = t_f + emf_alpha * (r_f - t_f)
+        s_v = s.view(-1, 1, 1, 1)
+        x_s = (1.0 - s_v) * noise_f + s_v * x1_f
+        x_hat_s = gen(
+            x_s,
+            s,
+            cond_sub.ctx_feats,
+            cond_sub.rays_ctx,
+            cond_sub.rays_tgt,
+            r=r_f,
+            prev=cond_sub.prev,
+            rays_prev=cond_sub.rays_prev,
+            prev_noise=cond_sub.prev_noise,
+            prev_mask=cond_sub.prev_mask,
+            cam_mask=cam_mask_sub,
+        )
+        u_s = (x_hat_s.float() - x_s) / (1.0 - s_v)
+        # 半群凸组合 u_tgt = alpha * v_c + (1 - alpha) * u_s 换算回 x 空间：
+        # x_t + (1 - t) * u_tgt = x_1 + (1 - t) * (1 - alpha) * (u_s - v_c)，永远有界且无需微小 Δt 除法。
+        delta_u = u_s - v_f
+        x_target = x1_f + ((1.0 - t_f).view(-1, 1, 1, 1) * (1.0 - emf_alpha)) * delta_u
+        eff_du = ((1.0 - emf_alpha) * delta_u) / (r_f - t_f).clamp(min=1e-4).view(-1, 1, 1, 1)
+        eff_du_rms = float(eff_du.square().mean().sqrt().item())
+        return x_target.detach(), eff_du_rms
+
+
+def meanflow_loss_breakdown(
+    gen: Generator,
+    x1: torch.Tensor,
+    cond: GeneratorCondition,
+    *,
+    variant: MeanFlowVariant = "pmf",
+    flow_ratio: float = 0.5,
+    t_eps: float = 0.05,
+    emf_alpha: float = 0.5,
+    adaptive_p: float = 1.0,
+    adaptive_c: float = 0.05,
+    lpips_fn: LpipsFn | None = None,
+    lpips_weight: float = 0.0,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, float, float, float]:
+    """SPEC §6.2 MeanFlow 损失（`pmf`/`emf`），返回 `(总损失, mse, lpips, du_rms)`。"""
+    assert x1.ndim == 4 and x1.shape[1] == 3, f"x1 形状应为 (B,3,H,W)，实际 {tuple(x1.shape)}"
+    if variant not in ("pmf", "emf"):
+        raise ValueError(f"不支持的 MeanFlow 变体：{variant!r}")
+    if lpips_weight < 0.0:
+        raise ValueError(f"lpips_weight 必须非负：{lpips_weight}")
+    if not 0.0 < emf_alpha < 1.0:
+        raise ValueError(f"emf_alpha 必须在 (0, 1) 内：{emf_alpha}")
+    if not 0.0 <= adaptive_p <= 1.0:
+        raise ValueError(f"adaptive_p 必须在 [0, 1] 内：{adaptive_p}")
+    if adaptive_c <= 0.0:
+        raise ValueError(f"adaptive_c 必须为正数：{adaptive_c}")
+
+    batch = x1.shape[0]
+    device = x1.device
+    x1_f = x1.float()
+    t, r = sample_meanflow_times(batch, device, flow_ratio=flow_ratio, t_eps=t_eps, generator=generator)
+    noise = _randn_on_device(x1.shape, device=device, generator=generator)
+    t_view = t.view(batch, 1, 1, 1)
+    x_t = (1.0 - t_view) * noise + t_view * x1_f
+    v_c = x1_f - noise
+
+    # 预先采样固定相机掩码，保证主前向与子批次 JVP/半群前向使用完全一致的条件子集。
+    cam_mask = gen.sample_camera_mask(batch, device, generator)
+    with autocast_ctx(device):
+        x_hat = gen(
+            x_t,
+            t,
+            cond.ctx_feats,
+            cond.rays_ctx,
+            cond.rays_tgt,
+            r=r,
+            prev=cond.prev,
+            rays_prev=cond.rays_prev,
+            prev_noise=cond.prev_noise,
+            prev_mask=cond.prev_mask,
+            cam_mask=cam_mask,
+        )
+
+    mf_mask = r > t
+    x_target = x1_f.clone()
+    du_rms = 0.0
+    if bool(mf_mask.any().item()):
+        cond_sub = _slice_condition(cond, mf_mask)
+        cam_mask_sub = cam_mask[mf_mask] if cam_mask is not None else None
+        x_sub = x_t[mf_mask]
+        t_sub = t[mf_mask]
+        r_sub = r[mf_mask]
+        v_sub = v_c[mf_mask]
+        if variant == "pmf":
+            du_dt_sub = _estimate_du_dt_pmf(gen, x_sub, t_sub, r_sub, v_sub, cond_sub, cam_mask_sub)
+            factor_sub = ((1.0 - t_sub) * (r_sub - t_sub)).view(-1, 1, 1, 1)
+            x_target[mf_mask] = (x1_f[mf_mask] + factor_sub * du_dt_sub).detach()
+            du_rms = float(du_dt_sub.square().mean().sqrt().item())
+        else:
+            x_tgt_sub, du_rms = _estimate_x_target_emf(
+                gen,
+                x1_f[mf_mask],
+                noise[mf_mask],
+                t_sub,
+                r_sub,
+                v_sub,
+                cond_sub,
+                cam_mask_sub,
+                emf_alpha=emf_alpha,
+            )
+            x_target[mf_mask] = x_tgt_sub
+
+    x_target = x_target.detach()
+    x_hat_f = x_hat.float()
+    per_sample_mse = (x_hat_f - x_target).square().mean(dim=(1, 2, 3))
+    # 尺度归一化自适应权重 w = (c / (e + c))^p：正常误差保持权重 ~1 与 LPIPS 对齐，离群 JVP 尖峰自动压权防发散。
+    if adaptive_p > 0.0:
+        weight = (adaptive_c / (per_sample_mse.detach() + adaptive_c)).pow(adaptive_p)
+        mse = (weight * per_sample_mse).mean()
+    else:
+        mse = per_sample_mse.mean()
+
+    if lpips_fn is not None and lpips_weight > 0.0:
+        perceptual = lpips_fn(x_hat_f, x1_f).mean()
+        total = mse + lpips_weight * perceptual
+        return total, float(mse.detach().item()), float(perceptual.detach().item()), du_rms
+    return mse, float(mse.detach().item()), 0.0, du_rms
+
+
+def loss_meanflow(
+    gen: Generator,
+    x1: torch.Tensor,
+    cond: GeneratorCondition,
+    *,
+    variant: MeanFlowVariant = "pmf",
+    flow_ratio: float = 0.5,
+    t_eps: float = 0.05,
+    emf_alpha: float = 0.5,
+    adaptive_p: float = 1.0,
+    adaptive_c: float = 0.05,
+    lpips_fn: LpipsFn | None = None,
+    lpips_weight: float = 0.0,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """SPEC §6.2 MeanFlow 阶段损失入口（ARCH §5.5）。"""
+    total, _, _, _ = meanflow_loss_breakdown(
+        gen,
+        x1,
+        cond,
+        variant=variant,
+        flow_ratio=flow_ratio,
+        t_eps=t_eps,
+        emf_alpha=emf_alpha,
+        adaptive_p=adaptive_p,
+        adaptive_c=adaptive_c,
+        lpips_fn=lpips_fn,
+        lpips_weight=lpips_weight,
+        generator=generator,
+    )
     return total

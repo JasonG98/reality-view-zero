@@ -1,6 +1,7 @@
 """设备/精度/随机种子/同步；其他模块不得出现设备字面量（ARCH §5.1、§7）。"""
 
 import contextlib
+import platform
 import random
 from contextlib import AbstractContextManager
 
@@ -38,3 +39,25 @@ def sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
     elif device.type == "mps":
         torch.mps.synchronize()
+
+
+def reset_peak_memory(device: torch.device) -> None:
+    """重置 CUDA 峰值显存统计，非 CUDA 设备为空操作。"""
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def peak_memory_mb(device: torch.device) -> float | None:
+    """返回 CUDA 峰值已分配显存（MiB），非 CUDA 设备返回 None（SPEC §7.5）。"""
+    if device.type == "cuda":
+        return float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
+    return None
+
+
+def device_name(device: torch.device) -> str:
+    """返回可读的加速器或处理器名称，用于基准测试报告。"""
+    if device.type == "cuda":
+        return str(torch.cuda.get_device_name(device))
+    if device.type == "mps":
+        return "Apple MPS"
+    return platform.processor() or platform.machine() or "cpu"

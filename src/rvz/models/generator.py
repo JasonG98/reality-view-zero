@@ -401,9 +401,13 @@ class Generator(nn.Module):
             "use_prev": self.use_prev,
         }
 
-    def _sample_camera_mask(
-        self, batch: int, device: torch.device, dropout_generator: torch.Generator | None
+    def sample_camera_mask(
+        self,
+        batch: int,
+        device: torch.device,
+        dropout_generator: torch.Generator | None = None,
     ) -> torch.Tensor | None:
+        """按训练态与 `p_drop` 采样相机级保留掩码 `(B, 1, 1, 2*4*N_ctx)`，供 MeanFlow 多次前向共享。"""
         if not self.training or self.p_drop <= 0.0:
             return None
         if dropout_generator is not None and dropout_generator.device != device:
@@ -457,6 +461,7 @@ class Generator(nn.Module):
         prev_mask: torch.Tensor | None = None,
         use_math_attn: bool | None = None,
         dropout_generator: torch.Generator | None = None,
+        cam_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """从带噪图像 `x_t`、时间步 `t`（及可选 `r`、`prev`）与多视角几何条件预测去噪图像 `x_hat`。"""
         assert x_t.ndim == 4 and x_t.shape[1:] == (3, self.drone_res, self.drone_res), (
@@ -484,11 +489,19 @@ class Generator(nn.Module):
         ).reshape(batch, 2 * 4 * self.num_ctx_patches, self.dim)
         ctx_tokens = self.ctx_norm(ctx_tokens)
 
-        dt = torch.zeros_like(t) if r is None else (t - r)
+        # 本仓库采用 t=0 噪声 -> t=1 数据，MeanFlow 区间满足 0 <= t <= r <= 1，步长 dt = r - t ∈ [0, 1]。
+        dt = torch.zeros_like(t) if r is None else (r - t)
         time_cond = self.t_mlp(_sinusoidal_embedding(t, self.time_freq_dim)) + self.dt_mlp(
             _sinusoidal_embedding(dt, self.time_freq_dim)
         )
-        ctx_mask = self._sample_camera_mask(batch, x_t.device, dropout_generator)
+        if cam_mask is not None:
+            expected_mask_shape = (batch, 1, 1, 2 * 4 * self.num_ctx_patches)
+            assert cam_mask.shape == expected_mask_shape and cam_mask.dtype == torch.bool, (
+                f"cam_mask 应为 {expected_mask_shape} bool 张量，实际 {tuple(cam_mask.shape)} ({cam_mask.dtype})"
+            )
+            ctx_mask: torch.Tensor | None = cam_mask
+        else:
+            ctx_mask = self.sample_camera_mask(batch, x_t.device, dropout_generator)
 
         if prev is not None:
             if not self.use_prev:

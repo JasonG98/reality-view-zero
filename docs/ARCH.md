@@ -69,7 +69,8 @@ reality-view-zero/
 │       │   └── loop.py          # 训练循环、checkpoint、EMA、日志
 │       └── evaluate/            # 注意不叫 eval（避免遮蔽内建）
 │           ├── __init__.py
-│           ├── metrics.py       # LPIPS/PSNR/SSIM、基线、分桶、延迟
+│           ├── metrics.py       # LPIPS/PSNR/SSIM、基线、滚动漂移、分桶
+│           ├── bench.py         # M5 延迟与峰值显存基准测试
 │           └── report.py        # report.json 与对比图
 ├── tests/
 │   ├── fakes.py                 # 离线假编码器与合成 episode 构造器
@@ -83,6 +84,7 @@ reality-view-zero/
 │   ├── test_metrics_and_regress.py
 │   ├── test_rays.py
 │   ├── test_generator.py
+│   ├── test_meanflow.py         # M5 pMF/EMF、少步采样与 bench 测试
 │   └── test_pipeline_tiny.py    # 端到端小集成
 ├── data/                        # gitignore：raw/ feats/
 └── runs/                        # gitignore：日志、checkpoint、报告
@@ -248,6 +250,9 @@ def get_device() -> torch.device            # cuda > mps > cpu
 def autocast_ctx(device) -> ContextManager  # cuda: bf16；其他: 空上下文（fp32）
 def seed_everything(seed: int) -> None
 def sync(device) -> None                    # 计时前后同步
+def reset_peak_memory(device) -> None       # CUDA 峰值显存计数清零
+def peak_memory_mb(device) -> float | None  # CUDA 峰值已分配显存（MiB）；非 CUDA 返回 None
+def device_name(device) -> str              # 可读加速器/CPU 型号名
 ```
 - 其他模块**不得**出现 `.cuda()`、`"cuda"` 字面量。
 
@@ -368,9 +373,10 @@ def build_condition(ctx_feats, ctx_T_tgt, K_ctx, tgt_T, K_tgt, *, encoder_res, d
 def math_attention_ctx(enabled: bool = True) -> ContextManager[None]  # M5 JVP 数学注意力开关
 class Generator(nn.Module):
     def __init__(self, ..., use_prev: bool = False)                   # M3 checkpoint 默认 False 无缝兼容
-    def forward(self, x_t, t, ctx_feats, rays_ctx, rays_tgt, *, r=None, prev=None, rays_prev=None, prev_noise=None, prev_mask=None, use_math_attn=None, dropout_generator=None) -> Tensor  # x_hat
-# sampler.py（M3/M4）
-def sample(gen, cond, steps: int = 50, kind: Literal["fm", "meanflow"] = "fm", generator=None) -> Tensor
+    def sample_camera_mask(self, batch, device, dropout_generator=None) -> Tensor | None  # 供 MeanFlow 多次前向共享掩码
+    def forward(self, x_t, t, ctx_feats, rays_ctx, rays_tgt, *, r=None, prev=None, rays_prev=None, prev_noise=None, prev_mask=None, use_math_attn=None, dropout_generator=None, cam_mask=None) -> Tensor  # x_hat
+# sampler.py（M3/M4/M5）
+def sample(gen, cond, steps: int = 50, kind: Literal["fm", "meanflow"] = "fm", generator=None) -> Tensor  # 均采用 0<=t<=r<=1 x-prediction 桥接
 ```
 
 **生成器内部张量流**（默认 128×128，patch 8，dim 512）
@@ -379,7 +385,7 @@ def sample(gen, cond, steps: int = 50, kind: Literal["fm", "meanflow"] = "fm", g
 x_t (B,3,128,128) ── patchify(8) ──► (B,256,192) ─ Linear→512 ─ + pos + ray_embed(tgt) ──┐
 prev (B,3,128,128) ─ patchify(8) ─ Linear→512 + pos + ray_embed(prev) + noise_emb (M4) ──┼─► Cross-Attn KV (≤768)
 ctx feats (B,2,4,N,768) ─ Linear→512 ─ + ray_embed(ctx) + cam/time emb ─► (B,≤512,512) ──┘
-t / (r,t) ─ sinusoidal ─ t_mlp + dt_mlp(t-r) ─► c (B,512)  → AdaLN 调制                   │
+t / (r,t) ─ sinusoidal ─ t_mlp + dt_mlp(r-t) ─► c (B,512)  → AdaLN 调制                   │
                                                                                          ▼
           [ DiT block × depth ]  self-attn(QK-Norm) → cross-attn(ctx+prev, QK-Norm) → MLP （AdaLN-Zero）
                                                                                          │
@@ -398,14 +404,16 @@ def sample_prev_condition(prev_rgb, *, noise_max, p_drop_prev, generator=None) -
 def x_prediction_loss_breakdown(x_hat, x1, *, lpips_fn=None, lpips_weight=0.0) -> tuple[Tensor, float, float]
 def loss_regress(x_hat, x1, ...) -> Tensor
 def loss_fm(gen, x1, cond, ...) -> Tensor                             # x 空间 MSE + λ·LPIPS（fm / fm_rec 共用）
-def loss_meanflow(gen, batch, variant: Literal["pmf", "emf"], ...) -> Tensor  # （M5）
+def sample_meanflow_times(batch, device, *, flow_ratio=0.5, t_eps=0.05, generator=None) -> tuple[Tensor, Tensor]  # 0<=t<=r<=1（M5）
+def meanflow_loss_breakdown(gen, x1, cond, *, variant="pmf", ...) -> tuple[Tensor, float, float, float]  # pmf(JVP)/emf(半群) + 自适应权重（M5）
+def loss_meanflow(gen, x1, cond, *, variant: Literal["pmf", "emf"] = "pmf", ...) -> Tensor  # （M5）
 def loss_aux_cross_cam(...) -> Tensor                                 # （M6）
 # loop.py
-def run(cfg: Config, stage: Literal["regress", "fm", "fm_rec"], run_dir: Path, *, resume=False, init_from=None, overfit_seed=None, ...) -> Path
+def run(cfg: Config, stage: Literal["regress", "fm", "fm_rec", "meanflow"], run_dir: Path, *, resume=False, init_from=None, overfit_seed=None, ...) -> Path
 ```
-- `loop.py` 负责：构建模型/数据、优化器、EMA、AMP（模型前向走 `device.autocast_ctx`，损失在上下文外以 fp32 计算）、日志、checkpoint、resume。
+- `loop.py` 负责：构建模型/数据、优化器、EMA、AMP（模型前向走 `device.autocast_ctx`，损失、JVP/半群目标在 fp32 计算）、日志、checkpoint、resume。
 - 阶段差异只体现在"用哪个损失 + 哪些条件被启用"，循环本身不分叉。
-- checkpoint 内容：`stage`、`step`、`model`、`ema`、`optimizer`、`model_meta`、`config`（YAML 字符串）、`git_hash`、`versions`。
+- checkpoint 内容：`stage`、`step`、`model`、`ema`、`optimizer`、`model_meta`、`meanflow_variant`、`config`（YAML 字符串）、`git_hash`、`versions`。
 
 ### 5.6 `evaluate`
 
@@ -419,12 +427,15 @@ def predict_batch(stage, model, batch, *, steps=50, limit=None, generator=None, 
 def rollout_trajectories_batch(stage, model, dataset, trajectories, *, start_step, rollout_steps, steps, prev_noise_infer, device, generator=None) -> list[tuple[Tensor, Tensor]]
 def evaluate_copy_nearest_cam(cfg, *, split="val", ...) -> EvalReport
 def evaluate_checkpoint(checkpoint_path, cfg, *, split="val", use_ema=True, steps=50, ...) -> EvalReport
-def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, start_step=1, prev_noise_infer=None, ...) -> RolloutReport  # （M4）
+def evaluate_checkpoint_multi_steps(checkpoint_path, cfg, *, steps_list, split="val", ...) -> list[EvalReport]  # （M5 --steps 1,2,4,50）
+def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, start_step=1, prev_noise_infer=None, ...) -> RolloutReport  # （M4/M5）
 def bucketize(meta, T_tgt) -> dict[str, str]        # 距离/高度/转弯角速度/弹簧臂与遮挡状态（M7）
-def measure_latency(gen, cond, steps, device, warmup=10, iters=50) -> dict  # （M5）
+# bench.py（M5，按 SPEC §10 单文件体量从 metrics.py 独立拆分）
+def measure_latency(gen, cond, steps, device, *, kind="meanflow", warmup=10, iters=50) -> LatencyStats
+def benchmark_latency(cfg, *, checkpoint_path=None, steps_list=None, kind="auto", ...) -> BenchReport
 # report.py（M3 单步对比图、M4 滚动条带图，M7 扩展汇总报告）
 def sample_checkpoint(checkpoint_path, cfg, *, seed, step=1, drone_index=0, steps=50, out_dir=..., ...) -> dict[str, Path]
-def sample_rollout_checkpoint(checkpoint_path, cfg, *, seed, start_step=1, drone_index=0, rollout_steps=10, steps=50, ...) -> dict[str, Path]  # （M4）
+def sample_rollout_checkpoint(checkpoint_path, cfg, *, seed, start_step=1, drone_index=0, rollout_steps=10, steps=50, ...) -> dict[str, Path]  # （M4/M5）
 def build_report(results, out_dir) -> None           # report.json + 对比图（M7）
 ```
 
@@ -466,7 +477,8 @@ def build_report(results, out_dir) -> None           # report.json + 对比图�
 | 单元/集成 | `metrics_and_regress`：PSNR/SSIM/LPIPS（mock）、`copy_nearest_cam`、regress 训练/resume/评估、依赖边界 | 默认 |
 | 单元 | `rays`：torch 实现与 numpy 参考一致（容差 1e-5） | 默认 |
 | 单元 | `generator`：tiny 配置（CPU）前向/反向、形状、有限性 | 默认 |
-| 集成 | `test_pipeline_tiny`：生成 2 个 episode → 用**假编码器**缓存特征 → 跑 2 个训练步 → 采样 | 默认（不下载大文件） |
+| 单元 | `meanflow`：时间对边界、pMF JVP 与中心差分一致、半群 EMF 小步长极限一致、弯曲轨迹 1/2/4 步精确采样、`bench` 契约 | 默认 |
+| 集成 | `test_pipeline_tiny`：生成 2 个 episode → 用**假编码器**缓存特征 → 跑 2 个训练步（`regress`/`fm`/`fm_rec`/`meanflow`）→ 多步评估/采样/`bench` | 默认（不下载大文件） |
 | 慢 | 真实 DINOv3 前向；单 episode 过拟合（G3①） | `slow` |
 | 设备 | MPS/CUDA 上的前向与 `jvp` 探测 | `gpu` |
 

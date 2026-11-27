@@ -102,7 +102,7 @@ def test_generator_math_attention_and_rt_interface() -> None:
                 param.copy_(torch.randn(param.shape, generator=gen) * 0.1)
     model.eval()
     x_t, t, cond = _make_tiny_inputs(batch=2)
-    r = t * 0.5
+    r = t + 0.5 * (1.0 - t)
 
     out_sdpa = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt, r=r)
     out_math_arg = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt, r=r, use_math_attn=True)
@@ -113,7 +113,18 @@ def test_generator_math_attention_and_rt_interface() -> None:
     torch.testing.assert_close(out_sdpa, out_math_ctx, atol=1e-5, rtol=0.0)
 
     out_no_r = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt)
+    out_diag_r = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt, r=t)
+    torch.testing.assert_close(out_no_r, out_diag_r, atol=0.0, rtol=0.0)
     assert not torch.allclose(out_sdpa, out_no_r, atol=1e-5)
+
+    # 传入固定 cam_mask 时，两次调用结果应严格一致（用于 MeanFlow JVP/EMF 共享掩码）。
+    model.train()
+    model.p_drop = 0.5
+    mask = model.sample_camera_mask(2, x_t.device, torch.Generator().manual_seed(3))
+    assert mask is not None
+    masked_a = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt, r=r, cam_mask=mask)
+    masked_b = model(x_t, t, cond.ctx_feats, cond.rays_ctx, cond.rays_tgt, r=r, cam_mask=mask)
+    torch.testing.assert_close(masked_a, masked_b, atol=0.0, rtol=0.0)
 
 
 def test_generator_camera_dropout_active_only_in_train_and_never_nan() -> None:

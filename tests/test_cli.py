@@ -7,6 +7,7 @@ import pytest
 
 from rvz import cli
 from rvz.config import Config
+from rvz.evaluate.bench import BenchReport, LatencyStats
 from rvz.evaluate.metrics import EvalReport, MetricSummary, RolloutReport, RolloutStepMetrics
 
 
@@ -226,6 +227,23 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         max_samples=10,
     )
 
+    eval_multi = Mock(return_value=[dummy, dummy])
+    monkeypatch.setattr(cli, "evaluate_checkpoint_multi_steps", eval_multi)
+    assert cli.main(["eval", "--checkpoint", "runs/r/ckpt/latest.pt", "--steps", "1,2,4,50", "--out", "runs/m"]) == 0
+    eval_multi.assert_called_once_with(
+        "runs/r/ckpt/latest.pt",
+        config,
+        steps_list=[1, 2, 4, 50],
+        split="val",
+        seeds=None,
+        out_dir=Path("runs/m"),
+        use_ema=True,
+        max_samples=None,
+    )
+
+    with pytest.raises(ValueError, match="rollout"):
+        cli.main(["eval", "--checkpoint", "runs/r/ckpt/latest.pt", "--rollout", "10", "--steps", "1,4"])
+
     with pytest.raises(ValueError, match=r"只能指定"):
         cli.main(["eval"])
 
@@ -362,3 +380,61 @@ def test_sample_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         use_ema=True,
         sample_seed=0,
     )
+
+
+def test_bench_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config()
+    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
+    bench_dummy = BenchReport(
+        platform="linux-x86_64",
+        device="cpu",
+        device_name="cpu",
+        torch_version="2.0",
+        rvz_version="0.1.0",
+        git_hash=None,
+        timestamp="now",
+        checkpoint="runs/mf/ckpt/latest.pt",
+        stage="meanflow",
+        use_ema=True,
+        model_meta={"dim": 16},
+        params=1000,
+        batch_size=1,
+        warmup=2,
+        iters=5,
+        results=[LatencyStats(1, "meanflow", 1, 2, 5, 1.0, 0.1, 1.0, 1.1, 1000.0, None)],
+    )
+    bench_mock = Mock(return_value=bench_dummy)
+    monkeypatch.setattr(cli, "benchmark_latency", bench_mock)
+
+    exit_code = cli.main(
+        [
+            "bench",
+            "--checkpoint",
+            "runs/mf/ckpt/latest.pt",
+            "--steps",
+            "1,2,4,50",
+            "--kind",
+            "meanflow",
+            "--warmup",
+            "2",
+            "--iters",
+            "5",
+            "--out",
+            "runs/bench_test",
+        ]
+    )
+    assert exit_code == 0
+    bench_mock.assert_called_once_with(
+        config,
+        checkpoint_path="runs/mf/ckpt/latest.pt",
+        steps_list=[1, 2, 4, 50],
+        kind="meanflow",
+        use_prev=None,
+        warmup=2,
+        iters=5,
+        use_ema=True,
+        out_dir=Path("runs/bench_test"),
+    )
+
+    with pytest.raises(ValueError, match="steps"):
+        cli.main(["bench", "--steps", "0,4"])
