@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from rvz.config import MeanFlowVariant
 from rvz.device import autocast_ctx
+from rvz.models.aux import CrossCamPredictor
 from rvz.models.generator import Generator, GeneratorCondition, add_prev_noise, math_attention_ctx
 
 
@@ -16,6 +17,12 @@ class LpipsFn(Protocol):
     """感知损失调用协议，支持在默认离线测试中注入轻量替身。"""
 
     def __call__(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor: ...
+
+
+class TeacherEncodeFn(Protocol):
+    """M6 跨相机自监督冻结教师编码协议：输入 `(B, 3, H, W)` 返回 `(B, N, C)`。"""
+
+    def __call__(self, rgb: torch.Tensor) -> torch.Tensor: ...
 
 
 class LpipsLoss(nn.Module):
@@ -442,3 +449,47 @@ def loss_meanflow(
         generator=generator,
     )
     return total
+
+
+def loss_aux_cross_cam(
+    predictor: CrossCamPredictor,
+    student_feats_t: torch.Tensor,
+    rays_ctx_t: torch.Tensor,
+    rgb_t: torch.Tensor,
+    teacher_encode_fn: TeacherEncodeFn,
+    *,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """SPEC §6.3 辅助损失：每样本随机丢 1 路相机，用其余 3 路学生特征预测其冻结教师特征。"""
+    assert student_feats_t.ndim == 4 and student_feats_t.shape[1] == 4, (
+        f"student_feats_t 形状应为 (B,4,N,C)，实际 {tuple(student_feats_t.shape)}"
+    )
+    batch, _, num_patches, feat_dim = student_feats_t.shape
+    assert rays_ctx_t.shape == (batch, 4, num_patches, 6), f"rays_ctx_t 形状异常：{tuple(rays_ctx_t.shape)}"
+    assert rgb_t.ndim == 5 and rgb_t.shape[:3] == (batch, 4, 3), f"rgb_t 形状异常：{tuple(rgb_t.shape)}"
+
+    device = student_feats_t.device
+    if generator is not None and generator.device != device:
+        drop_cam_ids = torch.randint(0, 4, (batch,), generator=generator, device=generator.device).to(device)
+    else:
+        drop_cam_ids = torch.randint(0, 4, (batch,), generator=generator, device=device)
+
+    all_cams = torch.arange(4, device=device).unsqueeze(0).expand(batch, 4)
+    kept_cam_ids = all_cams[all_cams != drop_cam_ids.unsqueeze(1)].view(batch, 3)
+
+    batch_idx = torch.arange(batch, device=device)
+    kept_feats = student_feats_t[batch_idx.unsqueeze(1), kept_cam_ids]  # (B, 3, N, C)
+    kept_rays = rays_ctx_t[batch_idx.unsqueeze(1), kept_cam_ids]  # (B, 3, N, 6)
+    target_rays = rays_ctx_t[batch_idx, drop_cam_ids]  # (B, N, 6)
+    dropped_rgb = rgb_t[batch_idx, drop_cam_ids]  # (B, 3, H, W)
+
+    teacher_feats = teacher_encode_fn(dropped_rgb).detach().float()
+    assert teacher_feats.shape == (batch, num_patches, feat_dim), (
+        f"冻结教师特征形状异常：期望 {(batch, num_patches, feat_dim)}，实际 {tuple(teacher_feats.shape)}"
+    )
+    with autocast_ctx(device):
+        pred_feats = predictor(kept_feats, kept_rays, kept_cam_ids, target_rays, drop_cam_ids)
+    pred_norm = F.normalize(pred_feats.float(), dim=-1)
+    teacher_norm = F.normalize(teacher_feats, dim=-1)
+    # 使用维度无关的余弦距离 (1 - cos_sim) ∈ [0, 2]，避免 MSE 按 C=768 均分后损失过小。
+    return (1.0 - (pred_norm * teacher_norm).sum(dim=-1)).mean()

@@ -13,6 +13,8 @@ YamlValue = None | bool | int | float | str | list["YamlValue"] | dict[str, "Yam
 SCHEMA_VERSION = 2
 SceneName = Literal["small_warehouse"]
 MeanFlowVariant = Literal["pmf", "emf"]
+LrScheduleName = Literal["constant", "cosine"]
+LoraBaseStage = Literal["meanflow", "fm_rec"]
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,21 @@ class TrainConfig:
     meanflow_adaptive_p: float = 1.0  # M5 自适应损失权重指数 p ∈ [0, 1]，抑制高频 JVP 离群尖峰
     meanflow_adaptive_c: float = 0.05  # M5 自适应权重尺度常数 c > 0，使正常误差权重保持约 1.0
     meanflow_use_prev: bool = False  # M5 meanflow 是否启用时间递归（默认 False 公平对标 fm 50 步）
+    lr_schedule: LrScheduleName = "constant"  # 学习率调度：constant 或 cosine
+    warmup_steps: int = 0  # 线性预热步数
+    min_lr_ratio: float = 0.1  # cosine 退火最低学习率相对基础 lr 的比例
+    lora_r: int = 8  # M6 LoRA 秩
+    lora_alpha: int = 16  # M6 LoRA 缩放系数
+    lora_encoder_lr: float = 2e-5  # M6 编码器 LoRA 学习率（低于生成器，SPEC §6.3）
+    lora_base_stage: LoraBaseStage = "meanflow"  # M6 联合训练底座损失（meanflow 或 fm_rec）
+    lora_grad_prev_frame: bool = False  # M6 默认仅对当前帧 t 保留编码器梯度，t-1 帧 stop-grad 控显存
+    lora_grad_checkpointing: bool = True  # M6 编码器梯度检查点，保障 16G 显存安全
+    aux_cross_cam_weight: float = 0.0  # M6 跨相机特征预测辅助损失权重（默认 0 关闭）
+    aux_cross_cam_dim: int = 256  # M6 跨相机预测头隐藏维度
+    aux_cross_cam_depth: int = 2  # M6 跨相机预测头层数
+    aux_cross_cam_heads: int = 4  # M6 跨相机预测头注意力头数
+    ablation_no_pose: bool = False  # M7 训练期去位姿消融：将 Plücker 射线置零
+    ablation_no_time: bool = False  # M7 训练期去时间消融：用当前步 t 覆盖 t-1 上下文
 
     def __post_init__(self) -> None:
         if self.batch <= 0 or self.steps <= 0 or self.log_every <= 0 or self.save_every <= 0:
@@ -154,6 +171,28 @@ class TrainConfig:
             raise ValueError("train.meanflow_adaptive_c 必须为正数")
         if not isinstance(self.meanflow_use_prev, bool):
             raise ValueError(f"train.meanflow_use_prev 必须为布尔值：{self.meanflow_use_prev!r}")
+        if self.lr_schedule not in get_args(LrScheduleName):
+            raise ValueError(f"train.lr_schedule 必须为 constant 或 cosine：{self.lr_schedule!r}")
+        if self.warmup_steps < 0:
+            raise ValueError("train.warmup_steps 必须非负")
+        if not 0.0 < self.min_lr_ratio <= 1.0:
+            raise ValueError("train.min_lr_ratio 必须在 (0, 1] 内")
+        if self.lora_r <= 0 or self.lora_alpha <= 0:
+            raise ValueError("train.lora_r 与 train.lora_alpha 必须为正整数")
+        if self.lora_encoder_lr <= 0.0:
+            raise ValueError("train.lora_encoder_lr 必须为正数")
+        if self.lora_base_stage not in get_args(LoraBaseStage):
+            raise ValueError(f"train.lora_base_stage 必须为 meanflow 或 fm_rec：{self.lora_base_stage!r}")
+        if not isinstance(self.lora_grad_prev_frame, bool) or not isinstance(self.lora_grad_checkpointing, bool):
+            raise ValueError("train.lora_grad_prev_frame 与 train.lora_grad_checkpointing 必须为布尔值")
+        if self.aux_cross_cam_weight < 0.0:
+            raise ValueError("train.aux_cross_cam_weight 必须非负")
+        if self.aux_cross_cam_dim <= 0 or self.aux_cross_cam_depth <= 0 or self.aux_cross_cam_heads <= 0:
+            raise ValueError("train.aux_cross_cam_dim/depth/heads 必须为正整数")
+        if self.aux_cross_cam_dim % self.aux_cross_cam_heads != 0:
+            raise ValueError("train.aux_cross_cam_dim 必须能被 train.aux_cross_cam_heads 整除")
+        if not isinstance(self.ablation_no_pose, bool) or not isinstance(self.ablation_no_time, bool):
+            raise ValueError("train.ablation_no_pose 与 train.ablation_no_time 必须为布尔值")
 
 
 @dataclass(frozen=True)

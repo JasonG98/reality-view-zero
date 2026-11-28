@@ -1,8 +1,7 @@
-"""评估指标（LPIPS/PSNR/SSIM）与 M2/M3 基线及 checkpoint 评估（SPEC §7.1–7.2、ARCH §5.6）。"""
+"""评估指标（LPIPS/PSNR/SSIM）、基线、消融与 checkpoint 评估（SPEC §7.1–7.3、ARCH §5.6）。"""
 
 import importlib.metadata
 import json
-import math
 import platform
 import subprocess
 import sys
@@ -10,18 +9,19 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import lpips
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from rvz.config import Config
+from rvz.config import Config, EncoderConfig
 from rvz.data.dataset import EpisodeDataset, Sample, SampleBatch, SplitName, collate_samples, make_dataset
 from rvz.device import autocast_ctx, get_device
-from rvz.models.generator import Generator, add_prev_noise, build_condition
+from rvz.evaluate.buckets import BucketStats, MetricSummary, SampleBucketMeta, aggregate_buckets, summarize_values
+from rvz.models.encoder import FrozenEncoder
+from rvz.models.generator import Generator, GeneratorCondition, build_condition
 from rvz.models.regress import RegressBaseline
 from rvz.models.sampler import SamplerKind
 from rvz.models.sampler import sample as sample_generator
@@ -33,9 +33,10 @@ SSIM_C2 = 0.03**2
 PSNR_MSE_FLOOR = 1e-10
 _UNIT_RANGE_TOL = 1e-3
 G4_DRIFT_RATIO_THRESHOLD = 1.3  # SPEC §11.1 G4 初值：第 10 步 LPIPS <= 1.3 * 第 1 步
-_GENERATOR_STAGES = ("fm", "fm_rec", "meanflow")
+_GENERATOR_STAGES = ("fm", "fm_rec", "meanflow", "lora")
 
 EvalModel = RegressBaseline | Generator
+AblationMode = Literal["none", "no_pose", "no_time", "drop_1cam", "drop_2cam"]
 
 
 class LpipsEvaluator(Protocol):
@@ -45,9 +46,14 @@ class LpipsEvaluator(Protocol):
 
 
 @dataclass(frozen=True)
-class MetricSummary:
-    mean: float
-    std: float
+class LoadedCheckpoint:
+    """加载后的评估模型包；M6 lora 阶段额外携带在线 LoRA 编码器与采样器类型。"""
+
+    stage: str
+    model: EvalModel
+    using_ema: bool
+    sampler_kind: SamplerKind
+    encoder: FrozenEncoder | None = None
 
 
 @dataclass(frozen=True)
@@ -65,40 +71,13 @@ class EvalReport:
     use_ema: bool | None = None
     sample_steps: int | None = None
     rvz_version: str = ""
+    ablation: str = "none"
+    buckets: dict[str, dict[str, BucketStats]] | None = None
 
 
-@dataclass(frozen=True)
-class RolloutStepMetrics:
-    step_idx: int
-    lpips: MetricSummary
-    psnr: MetricSummary
-    ssim: MetricSummary
-
-
-@dataclass(frozen=True)
-class RolloutReport:
-    name: str
-    split: str
-    num_trajectories: int
-    rollout_steps: int
-    start_step: int
-    sample_steps: int
-    prev_noise_infer: float | None
-    per_step: list[RolloutStepMetrics]
-    overall_lpips: MetricSummary
-    overall_psnr: MetricSummary
-    overall_ssim: MetricSummary
-    step1_lpips: float
-    stepK_lpips: float
-    drift_ratio: float
-    drift_threshold: float
-    drift_passed: bool
-    platform: str
-    git_hash: str | None
-    timestamp: str
-    checkpoint: str
-    use_ema: bool
-    rvz_version: str = ""
+def git_hash() -> str | None:
+    proc = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def to_unit_range(images: torch.Tensor) -> torch.Tensor:
@@ -177,11 +156,9 @@ def lpips_score(a: torch.Tensor, b: torch.Tensor, *, metric: LpipsEvaluator | No
 def baseline_copy_nearest_cam(sample: Sample) -> torch.Tensor:
     """SPEC §7.2 基线：选当前时刻光轴与无人机夹角最小的小车相机，缩放到无人机分辨率并输出 `[-1, 1]`。"""
     assert sample.ctx_rgb is not None, "copy_nearest_cam 需要 use_cache=False 的 ctx_rgb"
-    # OpenCV 相机系光轴为 +z，即位姿矩阵旋转部分的第 3 列。
     ctx_axes = sample.ctx_T_tgt[1, :, :3, 2]
     tgt_axis = sample.tgt_T[:3, 2]
-    cos_sim = ctx_axes @ tgt_axis
-    nearest_cam = int(torch.argmax(cos_sim).item())
+    nearest_cam = int(torch.argmax(ctx_axes @ tgt_axis).item())
     selected = sample.ctx_rgb[1, nearest_cam].unsqueeze(0)
     target_hw = (int(sample.tgt_rgb.shape[1]), int(sample.tgt_rgb.shape[2]))
     if selected.shape[-2:] != target_hw:
@@ -189,13 +166,14 @@ def baseline_copy_nearest_cam(sample: Sample) -> torch.Tensor:
     return selected.squeeze(0).mul(2.0).sub(1.0).clamp(-1.0, 1.0)
 
 
-def load_checkpoint_model(
+def load_checkpoint_bundle(
     checkpoint_path: str | Path,
     *,
     use_ema: bool = True,
     device: torch.device | None = None,
-) -> tuple[str, EvalModel, bool]:
-    """加载 regress 或 fm checkpoint（优先使用 EMA 权重）并置为 eval 模式。"""
+    encoder: FrozenEncoder | None = None,
+) -> LoadedCheckpoint:
+    """加载任意阶段 checkpoint（含 M6 lora 编码器与适配器权重）并置为 eval 模式。"""
     ckpt_file = Path(checkpoint_path)
     checkpoint = torch.load(ckpt_file, map_location="cpu", weights_only=True)
     stage = str(checkpoint["stage"])
@@ -208,14 +186,104 @@ def load_checkpoint_model(
     elif stage in _GENERATOR_STAGES:
         model = Generator(**model_meta).to(target_device)
     else:
-        raise ValueError(f"当前仅支持评估 regress/fm/fm_rec/meanflow checkpoint，收到 stage={stage!r}")
+        raise ValueError(f"当前仅支持评估 regress/fm/fm_rec/meanflow/lora checkpoint，收到 stage={stage!r}")
 
     ema_state = checkpoint["ema"]
     using_ema = bool(use_ema and ema_state is not None)
     weights = ema_state if using_ema else checkpoint["model"]
     model.load_state_dict(weights)
     model.eval()
-    return stage, model, using_ema
+
+    loaded_encoder: FrozenEncoder | None = None
+    if stage == "lora":
+        enc_meta = checkpoint.get("encoder_meta")
+        lora_weights = (
+            checkpoint.get("encoder_lora_ema")
+            if (use_ema and checkpoint.get("encoder_lora_ema") is not None)
+            else checkpoint.get("encoder_lora")
+        )
+        if enc_meta is None or lora_weights is None:
+            raise ValueError(f"lora checkpoint 缺少 encoder_meta 或 LoRA 权重：{ckpt_file}")
+        if encoder is not None:
+            loaded_encoder = encoder
+        else:
+            enc_cfg = EncoderConfig(
+                id=str(enc_meta["id"]),
+                res=int(enc_meta["res"]),
+                pool_2x2=bool(enc_meta["pool_2x2"]),
+            )
+            loaded_encoder = FrozenEncoder.from_config(enc_cfg)
+        if not loaded_encoder.lora_enabled:
+            loaded_encoder.enable_lora(int(enc_meta["lora_r"]), int(enc_meta["lora_alpha"]))
+        loaded_encoder.load_lora_state_dict(lora_weights)
+        loaded_encoder = loaded_encoder.to(target_device)
+        loaded_encoder.eval()
+
+    if stage == "meanflow":
+        sampler_kind: SamplerKind = "meanflow"
+    elif stage == "lora" and checkpoint.get("lora_base_stage") == "meanflow":
+        sampler_kind = "meanflow"
+    else:
+        sampler_kind = "fm"
+    return LoadedCheckpoint(
+        stage=stage,
+        model=model,
+        using_ema=using_ema,
+        sampler_kind=sampler_kind,
+        encoder=loaded_encoder,
+    )
+
+
+def load_checkpoint_model(
+    checkpoint_path: str | Path,
+    *,
+    use_ema: bool = True,
+    device: torch.device | None = None,
+) -> tuple[str, EvalModel, bool]:
+    """加载 checkpoint（优先使用 EMA 权重）并置为 eval 模式。"""
+    bundle = load_checkpoint_bundle(checkpoint_path, use_ema=use_ema, device=device)
+    return bundle.stage, bundle.model, bundle.using_ema
+
+
+def _resolve_batch_ctx_feats(
+    batch: SampleBatch,
+    limit: int,
+    encoder: FrozenEncoder | None,
+) -> torch.Tensor:
+    if batch.ctx_feats is not None:
+        return batch.ctx_feats[:limit]
+    if batch.ctx_rgb is None or encoder is None:
+        raise ValueError("离线特征缺失且未提供在线编码器，无法提取上下文特征")
+    rgb = batch.ctx_rgb[:limit]
+    n, num_steps, num_cams, channels, height, width = rgb.shape
+    flat = rgb.reshape(n * num_steps * num_cams, channels, height, width)
+    feats = encoder.encode(flat)
+    return feats.view(n, num_steps, num_cams, encoder.num_patches, encoder.embed_dim)
+
+
+def _apply_eval_ablation(
+    ctx_feats: torch.Tensor,
+    ctx_T_tgt: torch.Tensor,
+    meta: Sequence[dict[str, int]],
+    ablation: AblationMode,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if ablation == "none" or ablation == "no_pose":
+        return ctx_feats, ctx_T_tgt
+    if ablation == "no_time":
+        return (
+            torch.stack([ctx_feats[:, 1], ctx_feats[:, 1]], dim=1),
+            torch.stack([ctx_T_tgt[:, 1], ctx_T_tgt[:, 1]], dim=1),
+        )
+    if ablation in ("drop_1cam", "drop_2cam"):
+        # 按样本元信息确定性选择屏蔽相机，确保不同模型在相同样本上屏蔽完全一致的相机。
+        dropped = ctx_feats.clone()
+        n_drop = 1 if ablation == "drop_1cam" else 2
+        for idx, item in enumerate(meta):
+            base_cam = (int(item["seed"]) + int(item["t"])) % 4
+            for offset in range(n_drop):
+                dropped[idx, :, (base_cam + offset) % 4] = 0.0
+        return dropped, ctx_T_tgt
+    raise ValueError(f"不支持的消融模式：{ablation!r}")
 
 
 def predict_batch(
@@ -229,12 +297,18 @@ def predict_batch(
     prev: torch.Tensor | None = None,
     prev_noise: torch.Tensor | None = None,
     prev_mask: torch.Tensor | None = None,
+    encoder: FrozenEncoder | None = None,
+    sampler_kind: SamplerKind | None = None,
+    precomputed_ctx_feats: torch.Tensor | None = None,
+    ablation: AblationMode = "none",
 ) -> torch.Tensor:
     """对一个 SampleBatch 执行模型前向或 Flow Matching / MeanFlow 采样，返回 `[-1, 1]` 预测 `(B, 3, Hd, Wd)`。"""
-    assert batch.ctx_feats is not None
     n = batch.tgt_rgb.shape[0] if limit is None else min(batch.tgt_rgb.shape[0], limit)
-    ctx_feats = batch.ctx_feats[:n]
+    ctx_feats = (
+        precomputed_ctx_feats[:n] if precomputed_ctx_feats is not None else _resolve_batch_ctx_feats(batch, n, encoder)
+    )
     ctx_T_tgt = batch.ctx_T_tgt[:n]
+    ctx_feats, ctx_T_tgt = _apply_eval_ablation(ctx_feats, ctx_T_tgt, batch.meta[:n], ablation)
     K_ctx = batch.K_ctx[:n]
     tgt_T = batch.tgt_T[:n]
     K_tgt = batch.K_tgt[:n]
@@ -258,68 +332,24 @@ def predict_batch(
         prev_noise=prev_noise[:n] if prev_noise is not None else None,
         prev_mask=prev_mask[:n] if prev_mask is not None else None,
     )
-    sampler_kind: SamplerKind = "meanflow" if stage == "meanflow" else "fm"
-    return sample_generator(model, cond, steps=steps, kind=sampler_kind, generator=generator)
+    if ablation == "no_pose":
+        cond = GeneratorCondition(
+            ctx_feats=cond.ctx_feats,
+            rays_ctx=torch.zeros_like(cond.rays_ctx),
+            rays_tgt=torch.zeros_like(cond.rays_tgt),
+            prev=cond.prev,
+            rays_prev=torch.zeros_like(cond.rays_prev) if cond.rays_prev is not None else None,
+            prev_noise=cond.prev_noise,
+            prev_mask=cond.prev_mask,
+        )
+    resolved_kind: SamplerKind = (
+        sampler_kind if sampler_kind is not None else ("meanflow" if stage == "meanflow" else "fm")
+    )
+    return sample_generator(model, cond, steps=steps, kind=resolved_kind, generator=generator)
 
 
-def rollout_trajectories_batch(
-    stage: str,
-    model: Generator,
-    dataset: EpisodeDataset,
-    trajectories: Sequence[tuple[int, int]],
-    *,
-    start_step: int,
-    rollout_steps: int,
-    steps: int,
-    prev_noise_infer: float,
-    device: torch.device,
-    generator: torch.Generator | None = None,
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """对一批 `(seed, drone_index)` 轨迹并行自回归滚动 `rollout_steps` 步；按 `model.use_prev` 启用递归。"""
-    if start_step < 1 or rollout_steps < 1:
-        raise ValueError(f"start_step ({start_step}) 与 rollout_steps ({rollout_steps}) 必须为正整数")
-    if not trajectories:
-        raise ValueError("trajectories 不能为空")
-
-    batch_size = len(trajectories)
-    results: list[tuple[torch.Tensor, torch.Tensor]] = []
-    prev_pred: torch.Tensor | None = None
-    with torch.no_grad():
-        for offset in range(rollout_steps):
-            t_curr = start_step + offset
-            samples = [dataset[dataset.find_index(seed, t_curr, drone_idx)] for seed, drone_idx in trajectories]
-            batch = collate_samples(samples).to(device)
-            if offset == 0 or not model.use_prev:
-                pred = predict_batch(stage, model, batch, steps=steps, generator=generator)
-            else:
-                assert prev_pred is not None
-                noise_level = torch.full((batch_size,), prev_noise_infer, device=device, dtype=torch.float32)
-                prev_noisy = add_prev_noise(prev_pred, noise_level, generator=generator)
-                pred = predict_batch(
-                    stage,
-                    model,
-                    batch,
-                    steps=steps,
-                    generator=generator,
-                    prev=prev_noisy,
-                    prev_noise=noise_level,
-                )
-            prev_pred = pred
-            results.append((pred, batch.tgt_rgb))
-    return results
-
-
-def _git_hash() -> str | None:
-    proc = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
-def _summarize(values: list[float]) -> MetricSummary:
-    arr = np.asarray(values, dtype=np.float64)
-    mean = float(arr.mean())
-    std = float(arr.std(ddof=0))
-    assert math.isfinite(mean) and math.isfinite(std)
-    return MetricSummary(mean=round(mean, 6), std=round(std, 6))
+def _collect_bucket_metas(dataset: EpisodeDataset, total: int) -> list[SampleBucketMeta]:
+    return [SampleBucketMeta(*dataset.sample_bucket_fields(idx)) for idx in range(total)]
 
 
 def _write_report(report: EvalReport, out_dir: str | Path | None) -> None:
@@ -339,10 +369,11 @@ def evaluate_copy_nearest_cam(
     seeds: Sequence[int] | None = None,
     out_dir: str | Path | None = None,
     max_samples: int | None = None,
+    compute_buckets: bool = False,
     lpips_metric: LpipsEvaluator | None = None,
     device: torch.device | None = None,
 ) -> EvalReport:
-    """在指定划分上计算 `copy_nearest_cam` 基线的全部指标并可选写入 report.json。"""
+    """在指定划分上计算 `copy_nearest_cam` 基线的全部指标并可选输出分桶与 report.json。"""
     target_device = device if device is not None else get_device()
     dataset = make_dataset(cfg, split=split, use_cache=False, seeds=seeds)
     metric = lpips_metric if lpips_metric is not None else make_lpips_metric(target_device)
@@ -368,40 +399,47 @@ def evaluate_copy_nearest_cam(
             preds_buf.clear()
             tgts_buf.clear()
 
+    buckets = (
+        aggregate_buckets(_collect_bucket_metas(dataset, total), lpips_vals, psnr_vals, ssim_vals)
+        if compute_buckets
+        else None
+    )
     report = EvalReport(
         name="copy_nearest_cam",
         split=split if seeds is None else f"seeds({len(seeds)})",
         num_samples=total,
-        lpips=_summarize(lpips_vals),
-        psnr=_summarize(psnr_vals),
-        ssim=_summarize(ssim_vals),
+        lpips=summarize_values(lpips_vals),
+        psnr=summarize_values(psnr_vals),
+        ssim=summarize_values(ssim_vals),
         platform=f"{sys.platform}-{platform.machine()}",
-        git_hash=_git_hash(),
+        git_hash=git_hash(),
         timestamp=datetime.now(UTC).isoformat(),
         rvz_version=importlib.metadata.version("reality-view-zero"),
+        buckets=buckets,
     )
     _write_report(report, out_dir)
     return report
 
 
-def _evaluate_loaded_model(
-    stage: str,
-    model: EvalModel,
-    using_ema: bool,
+def _evaluate_loaded_bundle(
+    bundle: LoadedCheckpoint,
     checkpoint_path: str | Path,
+    dataset: EpisodeDataset,
     loader: DataLoader[SampleBatch],
     *,
     total: int,
     split_label: str,
-    steps: int,
+    steps_list: Sequence[int],
     sample_seed: int,
     metric: LpipsEvaluator,
+    ablation: AblationMode,
+    compute_buckets: bool,
     device: torch.device,
-) -> EvalReport:
-    sample_gen = torch.Generator().manual_seed(sample_seed)
-    lpips_vals: list[float] = []
-    psnr_vals: list[float] = []
-    ssim_vals: list[float] = []
+) -> list[EvalReport]:
+    gens = {step_count: torch.Generator().manual_seed(sample_seed) for step_count in steps_list}
+    lpips_map: dict[int, list[float]] = {step_count: [] for step_count in steps_list}
+    psnr_map: dict[int, list[float]] = {step_count: [] for step_count in steps_list}
+    ssim_map: dict[int, list[float]] = {step_count: [] for step_count in steps_list}
     seen = 0
     with torch.no_grad():
         for batch in loader:
@@ -409,29 +447,55 @@ def _evaluate_loaded_model(
                 break
             remaining = total - seen
             batch = batch.to(device)
-            pred = predict_batch(stage, model, batch, steps=steps, limit=remaining, generator=sample_gen)
-            pred_unit = to_unit_range(pred)
+            ctx_feats = _resolve_batch_ctx_feats(batch, min(batch.tgt_rgb.shape[0], remaining), bundle.encoder)
             tgt_unit = to_unit_range(batch.tgt_rgb[:remaining])
-            lpips_vals.extend(lpips_score(pred_unit, tgt_unit, metric=metric).cpu().tolist())
-            psnr_vals.extend(psnr(pred_unit, tgt_unit).cpu().tolist())
-            ssim_vals.extend(ssim(pred_unit, tgt_unit).cpu().tolist())
-            seen += int(pred_unit.shape[0])
+            for step_count in steps_list:
+                pred = predict_batch(
+                    bundle.stage,
+                    bundle.model,
+                    batch,
+                    steps=step_count,
+                    limit=remaining,
+                    generator=gens[step_count],
+                    encoder=bundle.encoder,
+                    sampler_kind=bundle.sampler_kind,
+                    precomputed_ctx_feats=ctx_feats,
+                    ablation=ablation,
+                )
+                pred_unit = to_unit_range(pred)
+                lpips_map[step_count].extend(lpips_score(pred_unit, tgt_unit, metric=metric).cpu().tolist())
+                psnr_map[step_count].extend(psnr(pred_unit, tgt_unit).cpu().tolist())
+                ssim_map[step_count].extend(ssim(pred_unit, tgt_unit).cpu().tolist())
+            seen += int(tgt_unit.shape[0])
 
-    return EvalReport(
-        name=stage,
-        split=split_label,
-        num_samples=seen,
-        lpips=_summarize(lpips_vals),
-        psnr=_summarize(psnr_vals),
-        ssim=_summarize(ssim_vals),
-        platform=f"{sys.platform}-{platform.machine()}",
-        git_hash=_git_hash(),
-        timestamp=datetime.now(UTC).isoformat(),
-        checkpoint=str(Path(checkpoint_path)),
-        use_ema=using_ema,
-        sample_steps=steps if stage in _GENERATOR_STAGES else None,
-        rvz_version=importlib.metadata.version("reality-view-zero"),
-    )
+    bucket_metas = _collect_bucket_metas(dataset, seen) if compute_buckets else None
+    platform_tag = f"{sys.platform}-{platform.machine()}"
+    cur_hash = git_hash()
+    rvz_ver = importlib.metadata.version("reality-view-zero")
+    return [
+        EvalReport(
+            name=bundle.stage,
+            split=split_label,
+            num_samples=seen,
+            lpips=summarize_values(lpips_map[step_count]),
+            psnr=summarize_values(psnr_map[step_count]),
+            ssim=summarize_values(ssim_map[step_count]),
+            platform=platform_tag,
+            git_hash=cur_hash,
+            timestamp=datetime.now(UTC).isoformat(),
+            checkpoint=str(Path(checkpoint_path)),
+            use_ema=bundle.using_ema,
+            sample_steps=step_count if bundle.stage in _GENERATOR_STAGES else None,
+            rvz_version=rvz_ver,
+            ablation=ablation,
+            buckets=(
+                aggregate_buckets(bucket_metas, lpips_map[step_count], psnr_map[step_count], ssim_map[step_count])
+                if bucket_metas is not None
+                else None
+            ),
+        )
+        for step_count in steps_list
+    ]
 
 
 def evaluate_checkpoint(
@@ -445,10 +509,13 @@ def evaluate_checkpoint(
     steps: int = 50,
     sample_seed: int = 0,
     max_samples: int | None = None,
+    ablation: AblationMode = "none",
+    compute_buckets: bool = False,
     lpips_metric: LpipsEvaluator | None = None,
+    encoder: FrozenEncoder | None = None,
     device: torch.device | None = None,
 ) -> EvalReport:
-    """加载 checkpoint（默认用 EMA 权重）并在指定划分上计算 LPIPS/PSNR/SSIM。"""
+    """加载 checkpoint（默认用 EMA 权重）并在指定划分上计算 LPIPS/PSNR/SSIM 与可选分桶。"""
     reports = evaluate_checkpoint_multi_steps(
         checkpoint_path,
         cfg,
@@ -459,7 +526,10 @@ def evaluate_checkpoint(
         use_ema=use_ema,
         sample_seed=sample_seed,
         max_samples=max_samples,
+        ablation=ablation,
+        compute_buckets=compute_buckets,
         lpips_metric=lpips_metric,
+        encoder=encoder,
         device=device,
     )
     return reports[0]
@@ -476,17 +546,20 @@ def evaluate_checkpoint_multi_steps(
     use_ema: bool = True,
     sample_seed: int = 0,
     max_samples: int | None = None,
+    ablation: AblationMode = "none",
+    compute_buckets: bool = False,
     lpips_metric: LpipsEvaluator | None = None,
+    encoder: FrozenEncoder | None = None,
     device: torch.device | None = None,
 ) -> list[EvalReport]:
-    """复⽤单次模型、数据集与 LPIPS 骨干，按多个采样步数评估 checkpoint（SPEC §9 `--steps 1,2,4,50`）。"""
+    """复用单次模型、数据集与 LPIPS 骨干，按多个采样步数评估 checkpoint（SPEC §9 `--steps 1,2,4,50`）。"""
     if not steps_list or any(s <= 0 for s in steps_list):
         raise ValueError(f"steps_list 必须为非空正整数序列：{list(steps_list)}")
 
     target_device = device if device is not None else get_device()
-    stage, model, using_ema = load_checkpoint_model(checkpoint_path, use_ema=use_ema, device=target_device)
+    bundle = load_checkpoint_bundle(checkpoint_path, use_ema=use_ema, device=target_device, encoder=encoder)
 
-    dataset = make_dataset(cfg, split=split, use_cache=True, seeds=seeds)
+    dataset = make_dataset(cfg, split=split, use_cache=bundle.encoder is None, seeds=seeds)
     metric = lpips_metric if lpips_metric is not None else make_lpips_metric(target_device)
     total = len(dataset) if max_samples is None else min(len(dataset), max_samples)
     loader: DataLoader[SampleBatch] = DataLoader(
@@ -497,22 +570,20 @@ def evaluate_checkpoint_multi_steps(
         collate_fn=collate_samples,
     )
     split_label = split if seeds is None else f"seeds({len(seeds)})"
-    reports = [
-        _evaluate_loaded_model(
-            stage,
-            model,
-            using_ema,
-            checkpoint_path,
-            loader,
-            total=total,
-            split_label=split_label,
-            steps=step_count,
-            sample_seed=sample_seed,
-            metric=metric,
-            device=target_device,
-        )
-        for step_count in steps_list
-    ]
+    reports = _evaluate_loaded_bundle(
+        bundle,
+        checkpoint_path,
+        dataset,
+        loader,
+        total=total,
+        split_label=split_label,
+        steps_list=steps_list,
+        sample_seed=sample_seed,
+        metric=metric,
+        ablation=ablation,
+        compute_buckets=compute_buckets,
+        device=target_device,
+    )
     if out_dir is not None:
         if len(reports) == 1:
             _write_report(reports[0], out_dir)
@@ -525,10 +596,11 @@ def evaluate_checkpoint_multi_steps(
                     json.dumps(asdict(rep), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
             summary = {
-                "name": stage,
+                "name": bundle.stage,
                 "split": split_label,
                 "checkpoint": str(Path(checkpoint_path)),
-                "use_ema": using_ema,
+                "use_ema": bundle.using_ema,
+                "ablation": ablation,
                 "steps": list(steps_list),
                 "results_by_steps": {
                     str(step_count): asdict(rep) for step_count, rep in zip(steps_list, reports, strict=True)
@@ -542,122 +614,3 @@ def evaluate_checkpoint_multi_steps(
                 json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
     return reports
-
-
-def evaluate_rollout(
-    checkpoint_path: str | Path,
-    cfg: Config,
-    *,
-    split: SplitName = "val",
-    seeds: Sequence[int] | None = None,
-    out_dir: str | Path | None = None,
-    use_ema: bool = True,
-    steps: int = 50,
-    rollout_steps: int | None = None,
-    start_step: int = 1,
-    prev_noise_infer: float | None = None,
-    sample_seed: int = 0,
-    max_trajectories: int | None = None,
-    lpips_metric: LpipsEvaluator | None = None,
-    device: torch.device | None = None,
-) -> RolloutReport:
-    """SPEC §7.4 递归漂移评估：按 batch 并行滚动推理 K 步，报告各步 LPIPS/PSNR/SSIM 曲线与漂移比值。"""
-    k_steps = cfg.eval.rollout_steps if rollout_steps is None else rollout_steps
-    noise_infer = cfg.eval.prev_noise_infer if prev_noise_infer is None else prev_noise_infer
-    if k_steps < 1 or start_step < 1:
-        raise ValueError(f"rollout_steps ({k_steps}) 与 start_step ({start_step}) 必须为正整数")
-    if not 0.0 <= noise_infer <= 1.0:
-        raise ValueError(f"prev_noise_infer 必须在 [0, 1] 内：{noise_infer}")
-
-    target_device = device if device is not None else get_device()
-    stage, model, using_ema = load_checkpoint_model(checkpoint_path, use_ema=use_ema, device=target_device)
-    if stage not in _GENERATOR_STAGES or not isinstance(model, Generator):
-        raise ValueError(f"滚动漂移评估仅支持 fm/fm_rec/meanflow checkpoint，收到 stage={stage!r}")
-
-    dataset = make_dataset(cfg, split=split, use_cache=True, seeds=seeds)
-    raw_trajs = dataset.trajectories()
-    for seed, _drone_idx, num_steps in raw_trajs:
-        if start_step + k_steps > num_steps:
-            raise ValueError(f"episode seed={seed} 总步数 {num_steps} 不足，无法从 step={start_step} 滚动 {k_steps} 步")
-    selected = [(seed, drone_idx) for seed, drone_idx, _ in raw_trajs]
-    if max_trajectories is not None:
-        selected = selected[:max_trajectories]
-    if not selected:
-        raise ValueError("没有可评估的无人机轨迹")
-
-    metric = lpips_metric if lpips_metric is not None else make_lpips_metric(target_device)
-    sample_gen = torch.Generator().manual_seed(sample_seed)
-    batch_size = min(cfg.train.batch, len(selected))
-
-    step_lpips: list[list[float]] = [[] for _ in range(k_steps)]
-    step_psnr: list[list[float]] = [[] for _ in range(k_steps)]
-    step_ssim: list[list[float]] = [[] for _ in range(k_steps)]
-
-    for batch_start in range(0, len(selected), batch_size):
-        chunk = selected[batch_start : batch_start + batch_size]
-        step_pairs = rollout_trajectories_batch(
-            stage,
-            model,
-            dataset,
-            chunk,
-            start_step=start_step,
-            rollout_steps=k_steps,
-            steps=steps,
-            prev_noise_infer=noise_infer,
-            device=target_device,
-            generator=sample_gen,
-        )
-        for step_offset, (pred, tgt) in enumerate(step_pairs):
-            pred_unit = to_unit_range(pred)
-            tgt_unit = to_unit_range(tgt)
-            step_lpips[step_offset].extend(lpips_score(pred_unit, tgt_unit, metric=metric).cpu().tolist())
-            step_psnr[step_offset].extend(psnr(pred_unit, tgt_unit).cpu().tolist())
-            step_ssim[step_offset].extend(ssim(pred_unit, tgt_unit).cpu().tolist())
-
-    per_step = [
-        RolloutStepMetrics(
-            step_idx=offset + 1,
-            lpips=_summarize(step_lpips[offset]),
-            psnr=_summarize(step_psnr[offset]),
-            ssim=_summarize(step_ssim[offset]),
-        )
-        for offset in range(k_steps)
-    ]
-    all_lpips = [v for row in step_lpips for v in row]
-    all_psnr = [v for row in step_psnr for v in row]
-    all_ssim = [v for row in step_ssim for v in row]
-    step1_lpips = per_step[0].lpips.mean
-    step_k_lpips = per_step[-1].lpips.mean
-    drift_ratio = round(step_k_lpips / max(step1_lpips, 1e-8), 6)
-
-    report = RolloutReport(
-        name=stage,
-        split=split if seeds is None else f"seeds({len(seeds)})",
-        num_trajectories=len(selected),
-        rollout_steps=k_steps,
-        start_step=start_step,
-        sample_steps=steps,
-        prev_noise_infer=noise_infer if model.use_prev else None,
-        per_step=per_step,
-        overall_lpips=_summarize(all_lpips),
-        overall_psnr=_summarize(all_psnr),
-        overall_ssim=_summarize(all_ssim),
-        step1_lpips=step1_lpips,
-        stepK_lpips=step_k_lpips,
-        drift_ratio=drift_ratio,
-        drift_threshold=G4_DRIFT_RATIO_THRESHOLD,
-        drift_passed=drift_ratio <= G4_DRIFT_RATIO_THRESHOLD,
-        platform=f"{sys.platform}-{platform.machine()}",
-        git_hash=_git_hash(),
-        timestamp=datetime.now(UTC).isoformat(),
-        checkpoint=str(Path(checkpoint_path)),
-        use_ema=using_ema,
-        rvz_version=importlib.metadata.version("reality-view-zero"),
-    )
-    if out_dir is not None:
-        out_path = Path(out_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
-        (out_path / "rollout_report.json").write_text(
-            json.dumps(asdict(report), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-    return report

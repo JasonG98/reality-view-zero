@@ -1,12 +1,13 @@
 """冻结视觉特征提取器：默认 DINOv3-B（patch 16），支持可选 2×2 池化与 LoRA（SPEC §5.1、ARCH §5.4）。"""
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import try_to_load_from_cache
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoImageProcessor, AutoModel
 
 from rvz.config import EncoderConfig
@@ -89,6 +90,8 @@ class FrozenEncoder(nn.Module):
         self.std = std
         self.pool_2x2 = pool_2x2
         self.lora_enabled = False
+        self.lora_r = 0
+        self.lora_alpha = 0
 
         self.register_buffer("_mean", torch.tensor(mean, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("_std", torch.tensor(std, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
@@ -163,10 +166,28 @@ class FrozenEncoder(nn.Module):
         return patches
 
     def encode(self, rgb: torch.Tensor) -> torch.Tensor:
-        """冻结前向：关闭梯度并经由平台 autocast 上下文输出 float32 `(B, N, C)`。"""
+        """无梯度前向（若启用 LoRA 则包含适配层权重）：经平台 autocast 输出 float32 `(B, N, C)`。"""
         self.backbone.eval()
         with torch.no_grad(), autocast_ctx(rgb.device):
             return self.forward(rgb).float()
+
+    def encode_online(self, rgb: torch.Tensor, *, with_grad: bool = True) -> torch.Tensor:
+        """M6 在线编码前向：保留主干 eval 态避免随机 dropout，按需保留 LoRA 梯度。"""
+        self.backbone.eval()
+        if not with_grad:
+            with torch.no_grad(), autocast_ctx(rgb.device):
+                return self.forward(rgb).float()
+        with autocast_ctx(rgb.device):
+            return self.forward(rgb).float()
+
+    def encode_frozen(self, rgb: torch.Tensor) -> torch.Tensor:
+        """冻结教师前向：若已挂载 LoRA 则临时屏蔽适配器，输出与原始冻结模型一致的特征。"""
+        self.backbone.eval()
+        if self.lora_enabled:
+            assert isinstance(self.backbone, PeftModel)
+            with torch.no_grad(), self.backbone.disable_adapter(), autocast_ctx(rgb.device):
+                return self.forward(rgb).float()
+        return self.encode(rgb)
 
     def enable_lora(self, r: int, alpha: int) -> None:
         """仅解冻 LoRA 适配层参数，保留主干冻结（SPEC §5.1）。"""
@@ -177,3 +198,49 @@ class FrozenEncoder(nn.Module):
         lora_cfg = LoraConfig(r=r, lora_alpha=alpha, target_modules=list(LORA_TARGET_MODULES))
         self.backbone = get_peft_model(self.backbone, lora_cfg)
         self.lora_enabled = True
+        self.lora_r = r
+        self.lora_alpha = alpha
+
+    def enable_gradient_checkpointing(self) -> None:
+        """为 ViT 主干启用非重入梯度检查点，降低 M6 在线 LoRA 训练激活显存。"""
+        base = self.backbone.get_base_model() if isinstance(self.backbone, PeftModel) else self.backbone
+        base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+
+    def lora_parameters(self) -> list[nn.Parameter]:
+        """返回所有可训练的 LoRA 参数列表。"""
+        if not self.lora_enabled:
+            raise RuntimeError("未启用 LoRA，不存在可训练的 LoRA 参数")
+        return [param for param in self.parameters() if param.requires_grad]
+
+    def lora_state_dict(self) -> dict[str, torch.Tensor]:
+        """仅导出 LoRA 适配层权重（CPU 拷贝），避免 checkpoint 重复保存整个预训练主干。"""
+        if not self.lora_enabled:
+            raise RuntimeError("未启用 LoRA，不能导出 lora_state_dict")
+        return {name: param.detach().cpu().clone() for name, param in self.named_parameters() if param.requires_grad}
+
+    def load_lora_state_dict(self, state: Mapping[str, torch.Tensor]) -> None:
+        """严格校验键集合并加载 LoRA 适配层权重。"""
+        if not self.lora_enabled:
+            raise RuntimeError("未启用 LoRA，不能加载 lora_state_dict")
+        trainable = {name: param for name, param in self.named_parameters() if param.requires_grad}
+        expected = set(trainable)
+        actual = set(state)
+        if actual != expected:
+            raise ValueError(f"LoRA 权重键不匹配：缺少 {sorted(expected - actual)}，多余 {sorted(actual - expected)}")
+        with torch.no_grad():
+            for name, param in trainable.items():
+                param.copy_(state[name].to(device=param.device, dtype=param.dtype))
+
+    def encoder_meta(self) -> dict[str, int | float | bool | str]:
+        return {
+            "id": self.encoder_id,
+            "revision": self.revision,
+            "res": self.input_res,
+            "patch_size": self.patch_size,
+            "pool_2x2": self.pool_2x2,
+            "num_patches": self.num_patches,
+            "embed_dim": self.embed_dim,
+            "lora_enabled": self.lora_enabled,
+            "lora_r": self.lora_r,
+            "lora_alpha": self.lora_alpha,
+        }

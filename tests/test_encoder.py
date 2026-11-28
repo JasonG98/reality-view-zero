@@ -73,14 +73,42 @@ def test_encode_returns_frozen_patch_tokens_and_supports_pool_2x2() -> None:
 
 def test_enable_lora_unfreezes_only_adapter_weights() -> None:
     encoder = _make_tiny_encoder(input_res=32)
+    rgb = torch.rand(2, 3, 32, 32)
+    frozen_ref = encoder.encode(rgb)
+
     encoder.enable_lora(r=4, alpha=8)
-    assert encoder.lora_enabled
+    assert encoder.lora_enabled and encoder.lora_r == 4 and encoder.lora_alpha == 8
     trainable_names = [name for name, param in encoder.named_parameters() if param.requires_grad]
     assert trainable_names
     assert all("lora_" in name for name in trainable_names)
-    out = encoder(torch.rand(1, 3, 32, 32))
-    out.sum().backward()
-    assert any(param.grad is not None for param in encoder.parameters() if param.requires_grad)
+
+    # 扰动 lora_B 后，encode_online 输出变化，但 encode_frozen 仍与原始冻结教师逐比特一致。
+    with torch.no_grad():
+        for name, param in encoder.named_parameters():
+            if "lora_B" in name:
+                param.fill_(0.05)
+    adapted = encoder.encode_online(rgb, with_grad=True)
+    assert float((adapted - frozen_ref).abs().max().item()) > 1e-4
+    teacher = encoder.encode_frozen(rgb)
+    torch.testing.assert_close(teacher, frozen_ref, atol=0.0, rtol=0.0)
+
+    # 启用梯度检查点后反传只更新 LoRA 参数。
+    encoder.enable_gradient_checkpointing()
+    adapted_ckpt = encoder.encode_online(rgb, with_grad=True)
+    adapted_ckpt.sum().backward()
+    assert any(param.grad is not None for param in encoder.lora_parameters())
+
+    # lora_state_dict 往返一致且拒绝键集合不匹配。
+    saved = encoder.lora_state_dict()
+    assert set(saved) == set(trainable_names)
+    with torch.no_grad():
+        for param in encoder.lora_parameters():
+            param.zero_()
+    encoder.load_lora_state_dict(saved)
+    torch.testing.assert_close(encoder.encode(rgb), adapted.detach(), atol=1e-6, rtol=1e-6)
+    with pytest.raises(ValueError, match="不匹配"):
+        encoder.load_lora_state_dict({})
+
     with pytest.raises(RuntimeError, match="禁止重复注入"):
         encoder.enable_lora(r=4, alpha=8)
 

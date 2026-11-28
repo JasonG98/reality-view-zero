@@ -13,9 +13,9 @@ from rvz.evaluate.metrics import (
     evaluate_checkpoint,
     evaluate_checkpoint_multi_steps,
     evaluate_copy_nearest_cam,
-    evaluate_rollout,
 )
 from rvz.evaluate.report import sample_checkpoint, sample_rollout_checkpoint
+from rvz.evaluate.rollout import evaluate_rollout
 from rvz.sim.record import generate_many
 from rvz.train.loop import run as run_train
 

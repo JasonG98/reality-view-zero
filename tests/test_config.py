@@ -104,6 +104,22 @@ def test_dump_config_roundtrip_and_new_validations(tmp_path: Path) -> None:
         TrainConfig(meanflow_adaptive_p=1.5)
     with pytest.raises(ValueError, match=r"train\.meanflow_adaptive_c"):
         TrainConfig(meanflow_adaptive_c=0.0)
+    with pytest.raises(ValueError, match=r"train\.lr_schedule"):
+        TrainConfig(lr_schedule="linear")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"train\.warmup_steps"):
+        TrainConfig(warmup_steps=-1)
+    with pytest.raises(ValueError, match=r"train\.min_lr_ratio"):
+        TrainConfig(min_lr_ratio=0.0)
+    with pytest.raises(ValueError, match=r"train\.lora_r"):
+        TrainConfig(lora_r=0)
+    with pytest.raises(ValueError, match=r"train\.lora_encoder_lr"):
+        TrainConfig(lora_encoder_lr=0.0)
+    with pytest.raises(ValueError, match=r"train\.lora_base_stage"):
+        TrainConfig(lora_base_stage="regress")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"train\.aux_cross_cam_weight"):
+        TrainConfig(aux_cross_cam_weight=-0.1)
+    with pytest.raises(ValueError, match="整除"):
+        TrainConfig(aux_cross_cam_dim=10, aux_cross_cam_heads=3)
     with pytest.raises(ValueError, match=r"eval\.steps"):
         EvalConfig(steps=[])
     with pytest.raises(ValueError, match=r"eval\.warmup"):

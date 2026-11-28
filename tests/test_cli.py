@@ -8,7 +8,9 @@ import pytest
 from rvz import cli
 from rvz.config import Config
 from rvz.evaluate.bench import BenchReport, LatencyStats
-from rvz.evaluate.metrics import EvalReport, MetricSummary, RolloutReport, RolloutStepMetrics
+from rvz.evaluate.buckets import MetricSummary
+from rvz.evaluate.metrics import EvalReport
+from rvz.evaluate.rollout import RolloutReport, RolloutStepMetrics
 
 
 @pytest.mark.parametrize(("passed", "expected_exit_code"), [(True, 0), (False, 1)])
@@ -208,11 +210,30 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "evaluate_checkpoint", eval_ckpt)
 
     assert cli.main(["eval", "--baseline", "copy_nearest_cam", "--out", "runs/out_n"]) == 0
-    eval_nearest.assert_called_once_with(config, split="val", seeds=None, out_dir=Path("runs/out_n"), max_samples=None)
+    eval_nearest.assert_called_once_with(
+        config,
+        split="val",
+        seeds=None,
+        out_dir=Path("runs/out_n"),
+        compute_buckets=False,
+        max_samples=None,
+    )
 
     assert (
         cli.main(
-            ["eval", "--checkpoint", "runs/r/ckpt/latest.pt", "--no-use-ema", "--steps", "4", "--max-samples", "10"]
+            [
+                "eval",
+                "--checkpoint",
+                "runs/r/ckpt/latest.pt",
+                "--no-use-ema",
+                "--steps",
+                "4",
+                "--buckets",
+                "--ablation",
+                "no_pose",
+                "--max-samples",
+                "10",
+            ]
         )
         == 0
     )
@@ -224,6 +245,8 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         out_dir=Path("runs/eval_latest"),
         use_ema=False,
         steps=4,
+        ablation="no_pose",
+        compute_buckets=True,
         max_samples=10,
     )
 
@@ -238,6 +261,8 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         seeds=None,
         out_dir=Path("runs/m"),
         use_ema=True,
+        ablation="none",
+        compute_buckets=False,
         max_samples=None,
     )
 
@@ -301,6 +326,7 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         rollout_steps=10,
         start_step=5,
         prev_noise_infer=0.2,
+        drop_cams=0,
         max_trajectories=None,
     )
 
@@ -419,6 +445,7 @@ def test_bench_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
             "2",
             "--iters",
             "5",
+            "--include-encoder",
             "--out",
             "runs/bench_test",
         ]
@@ -433,6 +460,7 @@ def test_bench_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         warmup=2,
         iters=5,
         use_ema=True,
+        include_encoder=True,
         out_dir=Path("runs/bench_test"),
     )
 

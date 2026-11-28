@@ -8,11 +8,15 @@ from pathlib import Path
 import pytest
 import torch
 
-from rvz.config import Config, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig
+from fakes import DeterministicFakeEncoder, write_synthetic_episode
+from rvz.config import Config, DataConfig, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig
+from rvz.data.features import cache_features, feature_cache_dir
 from rvz.evaluate.bench import benchmark_latency, measure_latency
 from rvz.geometry import intrinsics_from_fovy
 from rvz.models.generator import Generator, GeneratorCondition, build_condition
 from rvz.models.sampler import sample
+from rvz.train.loop import lr_multiplier
+from rvz.train.loop import run as run_train
 from rvz.train.losses import (
     _estimate_du_dt_pmf,
     _estimate_x_target_emf,
@@ -281,3 +285,95 @@ def test_measure_latency_and_benchmark_latency_cpu(tmp_path: Path) -> None:
     assert out_file.exists()
     loaded = json.loads(out_file.read_text(encoding="utf-8"))
     assert len(loaded["results"]) == 2
+    assert loaded["encoder_stats"] is None
+
+    fake_encoder = DeterministicFakeEncoder(encoder_id=cfg.encoder.id, input_res=cfg.encoder.res)
+    e2e_report = benchmark_latency(
+        cfg,
+        include_encoder=True,
+        encoder=fake_encoder,
+        out_dir=tmp_path / "bench_e2e",
+        device=torch.device("cpu"),
+    )
+    assert e2e_report.encoder_stats is not None
+    assert e2e_report.encoder_stats.num_cams == 4 and e2e_report.encoder_stats.mean_ms > 0.0
+    for item in e2e_report.results:
+        assert item.end_to_end_ms is not None and item.end_to_end_fps is not None
+        assert item.end_to_end_ms >= item.mean_ms
+
+
+def test_lr_schedule_cosine_warmup_and_resume(tmp_path: Path) -> None:
+    """验证 warmup + cosine LR 倍率曲线及 train/resume 恢复一致性。"""
+    assert lr_multiplier(0, 10, schedule="constant", warmup_steps=0, min_lr_ratio=0.1) == pytest.approx(1.0)
+    assert lr_multiplier(0, 10, schedule="cosine", warmup_steps=2, min_lr_ratio=0.1) == pytest.approx(0.5)
+    assert lr_multiplier(1, 10, schedule="cosine", warmup_steps=2, min_lr_ratio=0.1) == pytest.approx(1.0)
+    mid = lr_multiplier(5, 10, schedule="cosine", warmup_steps=2, min_lr_ratio=0.1)
+    assert 0.1 < mid < 1.0
+    assert lr_multiplier(9, 10, schedule="cosine", warmup_steps=2, min_lr_ratio=0.1) == pytest.approx(0.1)
+
+    raw_dir = tmp_path / "raw"
+    feats_root = tmp_path / "feats"
+    write_synthetic_episode(raw_dir, seed=0, num_steps=4, num_drones=1, robot_res=32, drone_res=16)
+    enc_cfg = EncoderConfig(id="fake/dinov3-tiny", res=32)
+    cache_features(
+        raw_dir,
+        feature_cache_dir(feats_root, enc_cfg),
+        DeterministicFakeEncoder(encoder_id=enc_cfg.id, input_res=enc_cfg.res),
+        enc_cfg,
+        batch_size=4,
+        device=torch.device("cpu"),
+    )
+    run_dir = tmp_path / "run_cos"
+    base_cfg = Config(
+        sim=SimConfig(robot_res=32, drone_res=16, steps=4, n_drones=1),
+        data=DataConfig(raw_dir=str(raw_dir), feats_dir=str(feats_root)),
+        encoder=enc_cfg,
+        model=ModelConfig(dim=16, depth=1, heads=4, patch=8),
+        train=TrainConfig(
+            batch=2,
+            lr=1e-2,
+            ema=0.9,
+            steps=2,
+            log_every=1,
+            save_every=2,
+            lpips_weight=0.0,
+            lr_schedule="cosine",
+            warmup_steps=1,
+            min_lr_ratio=0.1,
+        ),
+    )
+    run_dir_full = tmp_path / "run_cos_full"
+    full_cfg = Config(
+        sim=base_cfg.sim,
+        data=base_cfg.data,
+        encoder=base_cfg.encoder,
+        model=base_cfg.model,
+        train=TrainConfig(
+            batch=2,
+            lr=1e-2,
+            ema=0.9,
+            steps=4,
+            log_every=1,
+            save_every=4,
+            lpips_weight=0.0,
+            lr_schedule="cosine",
+            warmup_steps=1,
+            min_lr_ratio=0.1,
+        ),
+    )
+    run_train(full_cfg, "fm", run_dir_full, device=torch.device("cpu"))
+    full_lrs = [
+        json.loads(line)["lr"] for line in (run_dir_full / "log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(full_lrs) == 4
+    assert full_lrs[0] == pytest.approx(1e-2)
+    assert full_lrs[0] > full_lrs[1] > full_lrs[2] > full_lrs[3]
+    assert full_lrs[3] == pytest.approx(1e-3, rel=1e-4)
+
+    run_train(base_cfg, "fm", run_dir, device=torch.device("cpu"))
+    run_train(full_cfg, "fm", run_dir, resume=True, device=torch.device("cpu"))
+    rows = [json.loads(line) for line in (run_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    lrs = [row["lr"] for row in rows]
+    assert len(lrs) == 4
+    # 恢复后 step 3/4 按目标总步数 4 精确对齐完整曲线。
+    assert lrs[2:] == pytest.approx(full_lrs[2:], rel=1e-5)

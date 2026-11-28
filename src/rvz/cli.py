@@ -1,5 +1,6 @@
 """rvz 命令行入口（ARCH §9）；只做参数解析与调度，不含业务逻辑。"""
 
+import json
 import logging
 import os
 import sys
@@ -20,14 +21,14 @@ from rvz.data.viz import viz_episode
 from rvz.doctor import run_doctor  # 须晚于 MUJOCO_GL 设置
 from rvz.evaluate.bench import BenchKind, BenchReport, benchmark_latency
 from rvz.evaluate.metrics import (
+    AblationMode,
     EvalReport,
-    RolloutReport,
     evaluate_checkpoint,
     evaluate_checkpoint_multi_steps,
     evaluate_copy_nearest_cam,
-    evaluate_rollout,
 )
-from rvz.evaluate.report import sample_checkpoint, sample_rollout_checkpoint
+from rvz.evaluate.report import build_report, sample_checkpoint, sample_rollout_checkpoint
+from rvz.evaluate.rollout import RolloutReport, evaluate_rollout
 from rvz.models.encoder import FrozenEncoder
 from rvz.sim.record import generate_many
 from rvz.train.loop import StageName
@@ -151,7 +152,7 @@ class TrainCommand:
     """统一训练入口（SPEC §6、§9）。
 
     Args:
-        stage: 训练阶段（regress / fm / fm_rec / meanflow）。
+        stage: 训练阶段（regress / fm / fm_rec / meanflow / lora）。
         run: 运行名或目录（单个名称自动写入 runs/<name>）。
         config: YAML 配置路径。
         resume: 从 <run_dir>/ckpt/latest.pt 恢复训练。
@@ -224,6 +225,9 @@ class EvalCommand:
         rollout: 若指定则运行 K 步滚动漂移评估（SPEC §7.4，例如 --rollout 10）。
         rollout_start: 滚动评估起始时刻下标（默认 1）。
         prev_noise: 滚动评估时对上一步预测施加的噪声强度，缺省用 eval.prev_noise_infer。
+        buckets: 是否按 SPEC §7.3 输出四维分桶指标（距离/高度/角速度/弹簧臂与遮挡）。
+        ablation: 评估期条件消融（none / no_pose / no_time / drop_1cam / drop_2cam）。
+        drop_cams: 滚动评估时每步确定性屏蔽的小车相机数量（0/1/2）。
         max_samples: 可选最大评估样本数（滚动模式下为最大轨迹数）。
         overrides: 覆盖配置项。
     """
@@ -239,6 +243,9 @@ class EvalCommand:
     rollout: int | None = None
     rollout_start: int = 1
     prev_noise: float | None = None
+    buckets: bool = False
+    ablation: AblationMode = "none"
+    drop_cams: int = 0
     max_samples: int | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
@@ -259,6 +266,7 @@ class BenchCommand:
         warmup: 预热次数，缺省使用 eval.warmup（10）。
         iters: 正式计时次数，缺省使用 eval.iters（50）。
         use_ema: 加载 checkpoint 时优先使用 EMA 权重。
+        include_encoder: 同步测量 4 路小车相机在线编码耗时并报告端到端延迟。
         out: 报告输出目录，缺省为 runs/bench。
         overrides: 覆盖配置项。
     """
@@ -271,7 +279,28 @@ class BenchCommand:
     warmup: int | None = None
     iters: int | None = None
     use_ema: bool = True
+    include_encoder: bool = False
     out: str | None = None
+    overrides: Annotated[
+        tyro.conf.UseAppendAction[list[str]],
+        tyro.conf.arg(name="set", metavar="a.b.c=value"),
+    ] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReportCommand:
+    """汇总 M7 对比表、消融表、分桶表、漂移曲线、延迟表与定性对比图（SPEC §7.6）。
+
+    Args:
+        manifest: 汇总清单 JSON 路径。
+        out: 综合报告输出目录。
+        config: 可选 YAML 配置路径（保留统一 CLI 约定）。
+        overrides: 覆盖配置项。
+    """
+
+    manifest: str
+    out: str = "runs/v1_report"
+    config: str | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
         tyro.conf.arg(name="set", metavar="a.b.c=value"),
@@ -301,13 +330,18 @@ def _print_eval_report(report: EvalReport, out_dir: Path) -> None:
 
 def _print_rollout_report(report: RolloutReport, out_dir: Path) -> None:
     curve = " ".join(f"k{item.step_idx}={item.lpips.mean:.4f}" for item in report.per_step)
+    flicker_part = (
+        f" | flicker_l1={report.temporal_flicker_l1:.4f} ratio={report.temporal_flicker_ratio:.3f}"
+        if report.temporal_flicker_l1 is not None and report.temporal_flicker_ratio is not None
+        else ""
+    )
     print(
         f"[{report.name} rollout K={report.rollout_steps} start={report.start_step}] "
         f"split={report.split} traj={report.num_trajectories} | "
         f"step1={report.step1_lpips:.4f} -> step{report.rollout_steps}={report.stepK_lpips:.4f} "
         f"(ratio={report.drift_ratio:.3f}, <= {report.drift_threshold:.1f}: {'✅' if report.drift_passed else '❌'}) | "
         f"mean LPIPS={report.overall_lpips.mean:.4f} "
-        f"PSNR={report.overall_psnr.mean:.2f} dB SSIM={report.overall_ssim.mean:.4f}"
+        f"PSNR={report.overall_psnr.mean:.2f} dB SSIM={report.overall_ssim.mean:.4f}{flicker_part}"
     )
     print(f"LPIPS 曲线：{curve}")
     print(f"报告：{out_dir / 'rollout_report.json'}")
@@ -318,12 +352,25 @@ def _print_bench_report(report: BenchReport, out_dir: Path) -> None:
         f"[bench {report.stage}] {report.platform} | {report.device_name} ({report.device}) | "
         f"params={report.params:,} | batch={report.batch_size} warmup={report.warmup} iters={report.iters}"
     )
+    if report.encoder_stats is not None:
+        enc = report.encoder_stats
+        enc_mem = f" | peak_mem={enc.peak_memory_mb:.1f} MiB" if enc.peak_memory_mb is not None else ""
+        print(
+            f"  encoder ({enc.num_cams}x{enc.input_res}): "
+            f"{enc.mean_ms:.2f}±{enc.std_ms:.2f} ms (p50={enc.p50_ms:.2f}, p95={enc.p95_ms:.2f}) | "
+            f"{enc.fps:.2f} fps{enc_mem}"
+        )
     for item in report.results:
         mem_part = f" | peak_mem={item.peak_memory_mb:.1f} MiB" if item.peak_memory_mb is not None else ""
+        e2e_part = (
+            f" | e2e={item.end_to_end_ms:.2f} ms ({item.end_to_end_fps:.2f} fps)"
+            if item.end_to_end_ms is not None and item.end_to_end_fps is not None
+            else ""
+        )
         print(
             f"  steps={item.steps:<2d} ({item.kind}): "
             f"{item.mean_ms:.2f}±{item.std_ms:.2f} ms (p50={item.p50_ms:.2f}, p95={item.p95_ms:.2f}) | "
-            f"{item.fps:.2f} fps{mem_part}"
+            f"{item.fps:.2f} fps{mem_part}{e2e_part}"
         )
     print(f"报告：{out_dir / f'bench_{sys.platform}.json'}")
 
@@ -375,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
             "sample": SampleCommand,
             "eval": EvalCommand,
             "bench": BenchCommand,
+            "report": ReportCommand,
         },
         prog="rvz",
         description="reality-view-zero：多视角相机 → 无人机视角生成",
@@ -461,9 +509,17 @@ def main(argv: list[str] | None = None) -> int:
             warmup=command.warmup,
             iters=command.iters,
             use_ema=command.use_ema,
+            include_encoder=command.include_encoder,
             out_dir=out_dir,
         )
         _print_bench_report(bench_report, out_dir)
+        return 0
+    if isinstance(command, ReportCommand):
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
+        manifest_data = json.loads(Path(command.manifest).read_text(encoding="utf-8"))
+        outputs = build_report(manifest_data, command.out)
+        for name, path in outputs.items():
+            print(f"{name}: {path}")
         return 0
     if isinstance(command, EvalCommand):
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
@@ -488,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
                 rollout_steps=command.rollout,
                 start_step=command.rollout_start,
                 prev_noise_infer=command.prev_noise,
+                drop_cams=command.drop_cams,
                 max_trajectories=command.max_samples,
             )
             _print_rollout_report(rollout_report, out_dir)
@@ -499,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
                 split=command.split,
                 seeds=seeds,
                 out_dir=out_dir,
+                compute_buckets=command.buckets,
                 max_samples=command.max_samples,
             )
             _print_eval_report(eval_report, out_dir)
@@ -514,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=out_dir,
                 use_ema=command.use_ema,
                 steps=steps_list[0],
+                ablation=command.ablation,
+                compute_buckets=command.buckets,
                 max_samples=command.max_samples,
             )
             _print_eval_report(eval_report, out_dir)
@@ -526,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
                 seeds=seeds,
                 out_dir=out_dir,
                 use_ema=command.use_ema,
+                ablation=command.ablation,
+                compute_buckets=command.buckets,
                 max_samples=command.max_samples,
             )
             for rep in reports:

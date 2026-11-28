@@ -1,5 +1,7 @@
 """Episode 数据集、Sample 结构与目标 Base 系相对位姿换算（SPEC §2.3–2.5、§3.2、ARCH §5.3）。"""
 
+import json
+import math
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -142,6 +144,7 @@ class _EpisodeMeta:
     K_ctx_scaled: np.ndarray  # (4, 3, 3)
     T_W_Cdrone: np.ndarray  # (T, M, 4, 4)
     K_drone: np.ndarray  # (3, 3)
+    diagnostics: dict[str, int | float]
 
 
 def discover_episodes(
@@ -250,6 +253,11 @@ class EpisodeDataset(Dataset[Sample]):
                     )
 
             robot_hw = (int(robot_rgb.shape[2]), int(robot_rgb.shape[3]))
+            meta_payload = json.loads(str(episode["meta_json"]))
+            raw_diag = meta_payload.get("diagnostics", {}) if isinstance(meta_payload, dict) else {}
+            diagnostics: dict[str, int | float] = {
+                str(k): v for k, v in raw_diag.items() if isinstance(v, int | float) and not isinstance(v, bool)
+            }
             self._episodes.append(
                 _EpisodeMeta(
                     seed=seed,
@@ -262,6 +270,7 @@ class EpisodeDataset(Dataset[Sample]):
                     K_ctx_scaled=_scale_robot_intrinsics(episode["K_robot"], robot_hw, encoder_cfg.res),
                     T_W_Cdrone=np.array(episode["T_W_Cdrone"], dtype=np.float32, copy=True),
                     K_drone=np.array(episode["K_drone"], dtype=np.float32, copy=True),
+                    diagnostics=diagnostics,
                 )
             )
             for t in range(1, num_steps):
@@ -288,6 +297,20 @@ class EpisodeDataset(Dataset[Sample]):
         if idx is None:
             raise ValueError(f"数据集中找不到 seed={seed}, step={step}, drone_index={drone_index}")
         return idx
+
+    def sample_bucket_fields(self, index: int) -> tuple[float, float, float, bool, bool]:
+        """返回样本 `(距离 m, 高度 m, 步级 |Δyaw| 度, 弹簧臂缩短, 遮挡隐藏)` 供 M7 分桶统计。"""
+        ep_idx, t, m = self._index[index]
+        ep = self._episodes[ep_idx]
+        rel_xyz = ep.T_W_Cdrone[t, m, :3, 3] - ep.T_W_B[t, :3, 3]
+        distance_m = float(np.linalg.norm(rel_xyz))
+        height_m = float(ep.T_W_Cdrone[t, m, 2, 3])
+        yaw_curr = math.atan2(float(ep.T_W_B[t, 1, 0]), float(ep.T_W_B[t, 0, 0]))
+        yaw_prev = math.atan2(float(ep.T_W_B[t - 1, 1, 0]), float(ep.T_W_B[t - 1, 0, 0]))
+        step_yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_curr - yaw_prev), math.cos(yaw_curr - yaw_prev))))
+        spring_shortened = int(ep.diagnostics.get("spring_arm_shortened_steps", 0)) > 0
+        occlusion_hidden = int(ep.diagnostics.get("occlusion_hidden_steps", 0)) > 0
+        return distance_m, height_m, step_yaw_deg, spring_shortened, occlusion_hidden
 
     def __len__(self) -> int:
         return len(self._index)

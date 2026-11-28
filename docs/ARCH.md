@@ -58,20 +58,24 @@ reality-view-zero/
 │       │   └── dataset.py       # torch Dataset、采样、Sample 结构
 │       ├── models/
 │       │   ├── __init__.py
-│       │   ├── encoder.py       # 冻结 DINOv3（可选 LoRA）
+│       │   ├── encoder.py       # 冻结 DINOv3（可选 LoRA 在线编码、disable_adapter 教师输出与梯度检查点）
+│       │   ├── aux.py           # M6 跨相机自监督特征预测头（CrossCamPredictor）
 │       │   ├── regress.py       # M2 直接回归基线（无生成模型）
 │       │   ├── rays.py          # Plücker 射线嵌入（torch）
 │       │   ├── generator.py     # DiT 生成器（x-prediction）
 │       │   └── sampler.py       # flow matching / MeanFlow 采样
 │       ├── train/
 │       │   ├── __init__.py
-│       │   ├── losses.py        # 各阶段损失
-│       │   └── loop.py          # 训练循环、checkpoint、EMA、日志
+│       │   ├── losses.py        # 各阶段损失（含 pMF/EMF 与 M6 aux_cross_cam）
+│       │   └── loop.py          # 训练循环、LR 调度、checkpoint、EMA（含 LoRA）、日志
 │       └── evaluate/            # 注意不叫 eval（避免遮蔽内建）
 │           ├── __init__.py
-│           ├── metrics.py       # LPIPS/PSNR/SSIM、基线、滚动漂移、分桶
-│           ├── bench.py         # M5 延迟与峰值显存基准测试
-│           └── report.py        # report.json 与对比图
+│           ├── buckets.py       # M7 统计汇总与 SPEC §7.3 四维分桶
+│           ├── metrics.py       # LPIPS/PSNR/SSIM、基线、消融与单步/多步 checkpoint 评估
+│           ├── rollout.py       # M4/M7 自回归滚动漂移、丢相机压力与时序闪烁评估
+│           ├── bench.py         # M5/Phase 0 端到端（含在线编码器）延迟与峰值显存基准
+│           ├── charts.py        # M7 纯 Pillow 图表（漂移曲线、对数帕累托图、定性对比矩阵）
+│           └── report.py        # 单样例/滚动条带采样与 M7 build_report 综合汇总
 ├── tests/
 │   ├── fakes.py                 # 离线假编码器与合成 episode 构造器
 │   ├── test_geometry.py
@@ -84,7 +88,9 @@ reality-view-zero/
 │   ├── test_metrics_and_regress.py
 │   ├── test_rays.py
 │   ├── test_generator.py
-│   ├── test_meanflow.py         # M5 pMF/EMF、少步采样与 bench 测试
+│   ├── test_meanflow.py         # M5 pMF/EMF、少步采样、LR 调度与端到端 bench 测试
+│   ├── test_lora_stage.py       # M6 LoRA 联合训练、aux_cross_cam 与编码器冻结等价性测试
+│   ├── test_buckets_and_report.py  # M7 四维分桶、时序闪烁、消融与 rvz report 汇总测试
 │   └── test_pipeline_tiny.py    # 端到端小集成
 ├── data/                        # gitignore：raw/ feats/
 └── runs/                        # gitignore：日志、checkpoint、报告
@@ -345,6 +351,7 @@ def collate_samples(samples) -> SampleBatch
 class EpisodeDataset(torch.utils.data.Dataset):
     def trajectories(self) -> list[tuple[int, int, int]]              # (seed, drone_index, num_steps)
     def find_index(self, seed: int, step: int, drone_index: int) -> int
+    def sample_bucket_fields(self, index: int) -> tuple[float, float, float, bool, bool]  # M7 四维分桶原始字段
 def make_dataset(cfg, split="train", use_cache: bool = True, ...) -> EpisodeDataset
 ```
 - 位姿换算全部在 `dataset.py` 里用 `geometry` 完成，**模型侧只拿到"已在目标 Base 系下"的变换**。`K_ctx` 在加载时通过 `geometry.scale_K` 缩放到 `encoder.res` 像素坐标系，与特征网格一致。`EpisodeDataset` 按 `DataConfig.max_cached_episodes`（默认 512）延迟缓存 RGB 与 `.npy` mmap 句柄，保证多 worker DataLoader 安全与高吞吐。
@@ -358,7 +365,16 @@ class FrozenEncoder(nn.Module):
     def from_config(cls, cfg: EncoderConfig, *, local_files_only=None) -> "FrozenEncoder"
     def preprocess(self, rgb: Tensor) -> Tensor    # (B,3,H,W) [0,1] -> 缩放并按预训练均值/方差归一化
     def encode(self, rgb: Tensor) -> Tensor        # (B,3,H,W) -> (B,N,C)，no_grad，可选 2×2 池化
+    def encode_online(self, rgb: Tensor, *, with_grad: bool = True) -> Tensor  # M6 在线编码（保留 LoRA 梯度）
+    def encode_frozen(self, rgb: Tensor) -> Tensor                             # M6 disable_adapter() 零拷贝冻结教师特征
     def enable_lora(self, r: int, alpha: int) -> None
+    def enable_gradient_checkpointing(self) -> None                            # activation_checkpointing(use_reentrant=False)
+    def lora_parameters(self) -> list[nn.Parameter]
+    def lora_state_dict(self) -> dict[str, Tensor];  def load_lora_state_dict(self, state) -> None
+    def encoder_meta(self) -> dict[str, object]
+# aux.py（M6）
+class CrossCamPredictor(nn.Module):
+    def forward(self, visible_feats, visible_rays, masked_rays) -> Tensor      # 跨相机预测被遮蔽视角的特征 token
 # regress.py（M2）
 class RegressBaseline(nn.Module):
     def forward(self, ctx_feats, ctx_T_tgt, tgt_T, K_tgt) -> Tensor   # (B,3,Hd,Wd) [-1,1]
@@ -407,36 +423,53 @@ def loss_fm(gen, x1, cond, ...) -> Tensor                             # x 空间
 def sample_meanflow_times(batch, device, *, flow_ratio=0.5, t_eps=0.05, generator=None) -> tuple[Tensor, Tensor]  # 0<=t<=r<=1（M5）
 def meanflow_loss_breakdown(gen, x1, cond, *, variant="pmf", ...) -> tuple[Tensor, float, float, float]  # pmf(JVP)/emf(半群) + 自适应权重（M5）
 def loss_meanflow(gen, x1, cond, *, variant: Literal["pmf", "emf"] = "pmf", ...) -> Tensor  # （M5）
-def loss_aux_cross_cam(...) -> Tensor                                 # （M6）
+def loss_aux_cross_cam(predictor, student_feats_curr, ctx_rgb_curr, rays_ctx_curr, teacher_encode, *, generator=None) -> Tensor  # （M6 余弦距离）
 # loop.py
-def run(cfg: Config, stage: Literal["regress", "fm", "fm_rec", "meanflow"], run_dir: Path, *, resume=False, init_from=None, overfit_seed=None, ...) -> Path
+def lr_multiplier(step, total_steps, *, schedule="constant", warmup_steps=0, min_lr_ratio=0.1) -> float
+def run(cfg: Config, stage: Literal["regress", "fm", "fm_rec", "meanflow", "lora"], run_dir: Path, *, resume=False, init_from=None, overfit_seed=None, ...) -> Path
 ```
-- `loop.py` 负责：构建模型/数据、优化器、EMA、AMP（模型前向走 `device.autocast_ctx`，损失、JVP/半群目标在 fp32 计算）、日志、checkpoint、resume。
+- `loop.py` 负责：构建模型/数据、优化器（`lora` 阶段使用双学习率分组）、LR 调度（`constant`/`cosine`）、EMA（同时覆盖生成器与 LoRA 适配器）、AMP（模型前向走 `device.autocast_ctx`，损失与 JVP/半群目标在 fp32 计算）、训练期条件消融开关（`ablation_no_pose`/`ablation_no_time`）、日志、checkpoint、resume。
 - 阶段差异只体现在"用哪个损失 + 哪些条件被启用"，循环本身不分叉。
-- checkpoint 内容：`stage`、`step`、`model`、`ema`、`optimizer`、`model_meta`、`meanflow_variant`、`config`（YAML 字符串）、`git_hash`、`versions`。
+- checkpoint 内容：`stage`、`step`、`model`、`ema`、`optimizer`、`scheduler`、`model_meta`、`meanflow_variant`、`config`（YAML 字符串）、`git_hash`、`versions`；`lora` 阶段额外仅存轻量 `encoder_lora` / `encoder_lora_ema` / `encoder_meta` / `lora_base_stage` / `lora_config`（不存 340 MiB 冻结主干）。
 
 ### 5.6 `evaluate`
 
 ```python
+# buckets.py（M7，按 SPEC §10 拆分）
+@dataclass(frozen=True)
+class MetricSummary: mean, std, median, p95
+@dataclass(frozen=True)
+class SampleBucketMeta: distance_m, height_m, step_yaw_deg, spring_arm_shortened, occlusion_hidden
+def bucketize(sample_meta: SampleBucketMeta) -> dict[str, str]             # 四维分桶标签
+def aggregate_buckets(metas, lpips_vals, psnr_vals, ssim_vals) -> dict[str, dict[str, BucketStats]]
 # metrics.py
+AblationMode = Literal["none", "no_pose", "no_time", "drop_1cam", "drop_2cam"]
+@dataclass(frozen=True)
+class LoadedCheckpoint: stage, model, using_ema, sampler_kind, encoder=None
 def to_unit_range(images: Tensor) -> Tensor
 def lpips_score(a, b, *, metric=None) -> Tensor;  def psnr(a, b) -> Tensor;  def ssim(a, b) -> Tensor
 def baseline_copy_nearest_cam(sample: Sample) -> Tensor
-def load_checkpoint_model(checkpoint_path, *, use_ema=True, device=None) -> tuple[str, EvalModel, bool]
-def predict_batch(stage, model, batch, *, steps=50, limit=None, generator=None, prev=None, prev_noise=None, prev_mask=None) -> Tensor
-def rollout_trajectories_batch(stage, model, dataset, trajectories, *, start_step, rollout_steps, steps, prev_noise_infer, device, generator=None) -> list[tuple[Tensor, Tensor]]
-def evaluate_copy_nearest_cam(cfg, *, split="val", ...) -> EvalReport
-def evaluate_checkpoint(checkpoint_path, cfg, *, split="val", use_ema=True, steps=50, ...) -> EvalReport
-def evaluate_checkpoint_multi_steps(checkpoint_path, cfg, *, steps_list, split="val", ...) -> list[EvalReport]  # （M5 --steps 1,2,4,50）
-def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, start_step=1, prev_noise_infer=None, ...) -> RolloutReport  # （M4/M5）
-def bucketize(meta, T_tgt) -> dict[str, str]        # 距离/高度/转弯角速度/弹簧臂与遮挡状态（M7）
-# bench.py（M5，按 SPEC §10 单文件体量从 metrics.py 独立拆分）
+def load_checkpoint_bundle(checkpoint_path, *, use_ema=True, device=None, encoder=None) -> LoadedCheckpoint
+def predict_batch(stage, model, batch, *, steps=50, ablation="none", ...) -> Tensor
+def evaluate_copy_nearest_cam(cfg, *, split="val", compute_buckets=False, ...) -> EvalReport
+def evaluate_checkpoint(checkpoint_path, cfg, *, split="val", steps=50, ablation="none", compute_buckets=False, ...) -> EvalReport
+def evaluate_checkpoint_multi_steps(checkpoint_path, cfg, *, steps_list, split="val", ablation="none", compute_buckets=False, ...) -> list[EvalReport]
+# rollout.py（M4/M7，从 metrics.py 独立拆分）
+def temporal_flicker(preds_unit, tgts_unit) -> tuple[float, float]         # 相邻帧差分 L1 误差与幅度比
+def rollout_trajectories_batch(stage, model, dataset, trajectories, *, drop_cams=0, ...) -> list[tuple[Tensor, Tensor]]
+def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, drop_cams=0, ...) -> RolloutReport
+# bench.py（M5/Phase 0）
+def measure_encoder_latency(encoder, res, device, *, warmup=10, iters=50) -> EncoderLatencyStats
 def measure_latency(gen, cond, steps, device, *, kind="meanflow", warmup=10, iters=50) -> LatencyStats
-def benchmark_latency(cfg, *, checkpoint_path=None, steps_list=None, kind="auto", ...) -> BenchReport
-# report.py（M3 单步对比图、M4 滚动条带图，M7 扩展汇总报告）
+def benchmark_latency(cfg, *, checkpoint_path=None, steps_list=None, include_encoder=False, ...) -> BenchReport
+# charts.py（M7，纯 Pillow 零额外依赖）
+def plot_drift_curves(series, out_path, ...) -> Path
+def plot_pareto_steps(points, out_path, ...) -> Path
+def build_qualitative_panel(rows, out_path, ...) -> Path
+# report.py（M3 单步对比图、M4 滚动条带图、M7 综合报告汇总）
 def sample_checkpoint(checkpoint_path, cfg, *, seed, step=1, drone_index=0, steps=50, out_dir=..., ...) -> dict[str, Path]
-def sample_rollout_checkpoint(checkpoint_path, cfg, *, seed, start_step=1, drone_index=0, rollout_steps=10, steps=50, ...) -> dict[str, Path]  # （M4/M5）
-def build_report(results, out_dir) -> None           # report.json + 对比图（M7）
+def sample_rollout_checkpoint(checkpoint_path, cfg, *, seed, start_step=1, drone_index=0, rollout_steps=10, steps=50, ...) -> dict[str, Path]
+def build_report(manifest, out_dir) -> dict[str, Path]                     # report.json + summary.md + 3 张 PNG 图
 ```
 
 ---
@@ -477,7 +510,9 @@ def build_report(results, out_dir) -> None           # report.json + 对比图�
 | 单元/集成 | `metrics_and_regress`：PSNR/SSIM/LPIPS（mock）、`copy_nearest_cam`、regress 训练/resume/评估、依赖边界 | 默认 |
 | 单元 | `rays`：torch 实现与 numpy 参考一致（容差 1e-5） | 默认 |
 | 单元 | `generator`：tiny 配置（CPU）前向/反向、形状、有限性 | 默认 |
-| 单元 | `meanflow`：时间对边界、pMF JVP 与中心差分一致、半群 EMF 小步长极限一致、弯曲轨迹 1/2/4 步精确采样、`bench` 契约 | 默认 |
+| 单元 | `meanflow`：时间对边界、pMF JVP 与中心差分一致、半群 EMF 小步长极限一致、弯曲轨迹 1/2/4 步精确采样、LR 调度与端到端 `bench` 契约 | 默认 |
+| 单元/集成 | `lora_stage`：`encode_frozen` 与冻结主干逐比特一致、`lora_state_dict` 往返、`CrossCamPredictor` 梯度隔离、`--stage lora`（`pmf`/`emf` ± `aux_cross_cam`）与评估/滚动/采样闭环 | 默认 |
+| 单元/集成 | `buckets_and_report`：四维分桶边界与零样本桶聚合、`temporal_flicker` 单调性、评估/训练期消融、`--drop-cams` 滚动与 `rvz report` 端到端产出 | 默认 |
 | 集成 | `test_pipeline_tiny`：生成 2 个 episode → 用**假编码器**缓存特征 → 跑 2 个训练步（`regress`/`fm`/`fm_rec`/`meanflow`）→ 多步评估/采样/`bench` | 默认（不下载大文件） |
 | 慢 | 真实 DINOv3 前向；单 episode 过拟合（G3①） | `slow` |
 | 设备 | MPS/CUDA 上的前向与 `jvp` 探测 | `gpu` |
@@ -504,18 +539,20 @@ def build_report(results, out_dir) -> None           # report.json + 对比图�
 
 ---
 
-## 10. 扩展点
+## 10. 扩展点（含 v2 预案，见 SPEC §13）
 
-- **换仿真器**：写一个适配器，输出符合 `schema v2` 的 npz 即可；下游不改。RoboCasa 需单独环境（要求特定 Python 版本和分支），只通过 npz 交换。
-- **换编码器**：`EncoderConfig.id` + `encoder.py` 里的注册表；特征缓存 manifest 自动区分。
-- **换生成器变体**：`Generator` 的构造参数（dim/depth/heads/patch/条件开关）；新变体放同一文件，不新增顶层模块。
-- **输出多帧小片段**（M8）：在 `Sample` 增加 `tgt_rgb_seq`，生成器输出 token 维度扩展；采样器接口不变。
+- **换仿真器**：写一个适配器，输出符合 `schema v2/v3` 的 npz 即可；下游不改。RoboCasa 需单独环境（要求特定 Python 版本和分支），只通过 npz 交换。
+- **换编码器与升分辨率（v2-M8）**：`EncoderConfig.id`/`res`/`pool_2x2` + 特征缓存 manifest 自动区分；224×256 高分阶段可按需启用 `patch=16` 或 `pool_2x2` 维持显存与帧率预算，LoRA 推理部署前通过 `merge_and_unload()` 消除适配器前向开销。
+- **实时交互预览推理钩子（v2-M8）**：`rvz viewer --checkpoint` 保持 `rvz.sim` 严格不导入 `torch`；由 `sim.record.live_camera_frames` 输出纯 numpy RGB 与实时位姿，在 `viewer.py`/`cli.py` 层接入可选的在线推理回调（调用 `evaluate.metrics.load_checkpoint_bundle` 与 `models.sampler.sample`），实现“小车 4 路 | 真值无人机 | 实时滚动生成”三栏同步预览与交互调机位。
+- **动态物体与随机化场景的 `schema v3` 兼容策略（v2-M9）**：新增动态障碍/前景掩码字段（如可选 `fg_mask` 或逐帧物体位姿）时将 `SCHEMA_VERSION` 升至 `3`，在 `data/schema.py` 与 `data/dataset.py` 中对 `v2` 与 `v3` 做显式版本分发（`v2` 只读兼容不破坏，`v3` 解锁前景区域指标与多帧历史窗口）。
+- **360° 自由机位与 Self-Forcing 长程训练（v2-M10）**：`Generator` 与 `Sample` 位姿接口已使用通用 4×4 矩阵与 Plücker 射线，天然支持 360° 任意机位，仅需放宽 `sim/rig.py` 采样范围并扩展 `evaluate/buckets.py` 的象限分桶；Self-Forcing 滚动训练可在 `train/loop.py` 中作为 `meanflow` 的可选滚动展开步骤复用同一 `Generator` 与采样器。
+- **输出多帧小片段（可选）**：在 `Sample` 增加 `tgt_rgb_seq`，生成器输出 token 维度扩展；采样器接口不变。
 
 ---
 
 ## 11. 已知限制
 
-- 无人机能看到小车相机看不到的区域（被货架遮挡），这部分只能靠猜；通过限制无人机距离/朝向、时间上下文缓解，通过分桶评估暴露。
-- 主线统一使用单布局小型仓库 `small_warehouse`，`train/val/test` 划分检验的是未见轨迹与未见机位的新视角泛化，不覆盖跨仓库布局泛化（跨场景/多布局扩展留待 M8）。
+- 无人机能看到小车相机看不到的区域（被货架遮挡），这部分只能靠猜；通过限制无人机距离/朝向、时间上下文缓解，通过四维分桶评估暴露（v1 实测近距弹簧臂缩短段 `<1.40 m` 与急弯 `≥6°/步` 为主要难点）。
+- v1 主线统一使用单布局静态小型仓库 `small_warehouse`，M7 `ab_train_no_pose` 消融量化出静态仓库正后方先验下界为 LPIPS `0.3230`（Plücker 射线贡献 46.9% 进一步降幅至 `0.1714`）；跨物体/动态场景与 360° 自由机位泛化已规划入 v2-M9/M10（SPEC §13）。
 - 自由相机无滚转；本任务不需要。
-- Mac 上 bf16、JVP、部分算子可能不可用（见 SPEC §8、§12.2），Mac 只承担调试角色。
+- Mac 上 bf16、JVP、部分算子可能不可用（见 SPEC §8、§12.2），Mac 只承担调试角色（当前按用户指示暂停 Mac 侧验证，但保持设备无关代码与 `mac_debug.yaml` 兼容）。

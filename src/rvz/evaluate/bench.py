@@ -17,9 +17,11 @@ import numpy as np
 import torch
 
 from rvz.config import Config
+from rvz.data.features import PatchEncoder
 from rvz.device import device_name, get_device, peak_memory_mb, reset_peak_memory, sync
-from rvz.evaluate.metrics import load_checkpoint_model
+from rvz.evaluate.metrics import load_checkpoint_bundle
 from rvz.geometry import intrinsics_from_fovy
+from rvz.models.encoder import FrozenEncoder
 from rvz.models.generator import Generator, GeneratorCondition, build_condition
 from rvz.models.sampler import SamplerKind
 from rvz.models.sampler import sample as sample_generator
@@ -27,6 +29,21 @@ from rvz.models.sampler import sample as sample_generator
 BenchKind = Literal["auto", "fm", "meanflow"]
 _DEFAULT_FEAT_DIM = 768
 _ENCODER_PATCH_SIZE = 16
+
+
+@dataclass(frozen=True)
+class EncoderLatencyStats:
+    encoder_id: str
+    num_cams: int
+    input_res: int
+    warmup: int
+    iters: int
+    mean_ms: float
+    std_ms: float
+    p50_ms: float
+    p95_ms: float
+    fps: float
+    peak_memory_mb: float | None
 
 
 @dataclass(frozen=True)
@@ -42,6 +59,8 @@ class LatencyStats:
     p95_ms: float
     fps: float
     peak_memory_mb: float | None
+    end_to_end_ms: float | None = None
+    end_to_end_fps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +81,7 @@ class BenchReport:
     warmup: int
     iters: int
     results: list[LatencyStats]
+    encoder_stats: EncoderLatencyStats | None = None
 
 
 def _git_hash() -> str | None:
@@ -160,6 +180,63 @@ def measure_latency(
     )
 
 
+def measure_encoder_latency(
+    encoder: PatchEncoder,
+    input_res: int,
+    device: torch.device,
+    *,
+    num_cams: int = 4,
+    warmup: int = 10,
+    iters: int = 50,
+) -> EncoderLatencyStats:
+    """测量实时单步（4 路小车相机）编码器前向延迟与 CUDA 峰值显存。"""
+    if num_cams < 1 or input_res < 1:
+        raise ValueError(f"num_cams ({num_cams}) 与 input_res ({input_res}) 必须为正整数")
+    if warmup < 0 or iters < 1:
+        raise ValueError(f"warmup ({warmup}) 必须非负，iters ({iters}) 必须为正整数")
+    if isinstance(encoder, torch.nn.Module):
+        encoder.to(device)
+        encoder.eval()
+
+    rng = torch.Generator().manual_seed(0)
+    rgb = torch.rand((num_cams, 3, input_res, input_res), generator=rng, dtype=torch.float32).to(device)
+    with torch.no_grad():
+        for _ in range(warmup):
+            encoder.encode(rgb)
+        sync(device)
+
+        reset_peak_memory(device)
+        elapsed_ms: list[float] = []
+        for _ in range(iters):
+            sync(device)
+            start = time.perf_counter()
+            tokens = encoder.encode(rgb)
+            sync(device)
+            elapsed_ms.append((time.perf_counter() - start) * 1000.0)
+        assert torch.isfinite(tokens).all(), "编码器 bench 输出出现非有限值"
+        mem_mb = peak_memory_mb(device)
+
+    arr = np.asarray(elapsed_ms, dtype=np.float64)
+    mean_ms = float(arr.mean())
+    std_ms = float(arr.std(ddof=0))
+    p50_ms = float(np.percentile(arr, 50))
+    p95_ms = float(np.percentile(arr, 95))
+    assert math.isfinite(mean_ms) and mean_ms > 0.0
+    return EncoderLatencyStats(
+        encoder_id=encoder.encoder_id,
+        num_cams=num_cams,
+        input_res=input_res,
+        warmup=warmup,
+        iters=iters,
+        mean_ms=round(mean_ms, 4),
+        std_ms=round(std_ms, 4),
+        p50_ms=round(p50_ms, 4),
+        p95_ms=round(p95_ms, 4),
+        fps=round(1000.0 / mean_ms, 2),
+        peak_memory_mb=round(mem_mb, 2) if mem_mb is not None else None,
+    )
+
+
 def benchmark_latency(
     cfg: Config,
     *,
@@ -170,10 +247,12 @@ def benchmark_latency(
     warmup: int | None = None,
     iters: int | None = None,
     use_ema: bool = True,
+    include_encoder: bool = False,
+    encoder: PatchEncoder | None = None,
     out_dir: str | Path | None = None,
     device: torch.device | None = None,
 ) -> BenchReport:
-    """运行 batch=1 的 1/2/4/50 步采样延迟与显存基准测试，可选写入 bench_<platform>.json。"""
+    """运行 batch=1 的 1/2/4/50 步采样延迟与显存基准测试（可选含 4 路编码器端到端耗时）。"""
     target_steps = list(cfg.eval.steps if steps_list is None else steps_list)
     if not target_steps or any(s <= 0 for s in target_steps):
         raise ValueError(f"steps_list 必须为非空正整数序列：{target_steps}")
@@ -182,15 +261,23 @@ def benchmark_latency(
     target_device = device if device is not None else get_device()
 
     using_ema: bool | None = None
+    ckpt_encoder: PatchEncoder | None = None
     if checkpoint_path is not None:
-        stage, loaded_model, using_ema = load_checkpoint_model(checkpoint_path, use_ema=use_ema, device=target_device)
+        bundle = load_checkpoint_bundle(
+            checkpoint_path,
+            use_ema=use_ema,
+            device=target_device,
+            encoder=encoder if isinstance(encoder, FrozenEncoder) else None,
+        )
+        stage, loaded_model, using_ema = bundle.stage, bundle.model, bundle.using_ema
         if not isinstance(loaded_model, Generator):
             raise ValueError(f"bench 仅支持 Generator checkpoint，收到 stage={stage!r}")
         model = loaded_model
+        ckpt_encoder = bundle.encoder
         active_use_prev = model.use_prev if use_prev is None else use_prev
         if active_use_prev and not model.use_prev:
             raise ValueError("当前 checkpoint 未启用时间递归（use_prev=False），不能指定 use_prev=True")
-        resolved_kind: SamplerKind = ("meanflow" if stage == "meanflow" else "fm") if kind == "auto" else kind
+        resolved_kind: SamplerKind = bundle.sampler_kind if kind == "auto" else kind
     else:
         if cfg.encoder.res % _ENCODER_PATCH_SIZE != 0:
             raise ValueError(f"encoder.res ({cfg.encoder.res}) 不能被 {_ENCODER_PATCH_SIZE} 整除")
@@ -216,8 +303,25 @@ def benchmark_latency(
         model.eval()
         resolved_kind = "meanflow" if kind == "auto" else kind
 
+    encoder_stats: EncoderLatencyStats | None = None
+    if include_encoder or encoder is not None:
+        active_encoder: PatchEncoder = (
+            encoder
+            if encoder is not None
+            else (
+                ckpt_encoder if ckpt_encoder is not None else FrozenEncoder.from_config(cfg.encoder).to(target_device)
+            )
+        )
+        encoder_stats = measure_encoder_latency(
+            active_encoder,
+            cfg.sim.robot_res,
+            target_device,
+            warmup=n_warmup,
+            iters=n_iters,
+        )
+
     cond = _make_synthetic_bench_condition(model, target_device, use_prev=active_use_prev)
-    results = [
+    raw_results = [
         measure_latency(
             model,
             cond,
@@ -229,6 +333,29 @@ def benchmark_latency(
         )
         for step_count in target_steps
     ]
+    results: list[LatencyStats] = []
+    for item in raw_results:
+        if encoder_stats is not None:
+            e2e_ms = round(encoder_stats.mean_ms + item.mean_ms, 4)
+            results.append(
+                LatencyStats(
+                    steps=item.steps,
+                    kind=item.kind,
+                    batch_size=item.batch_size,
+                    warmup=item.warmup,
+                    iters=item.iters,
+                    mean_ms=item.mean_ms,
+                    std_ms=item.std_ms,
+                    p50_ms=item.p50_ms,
+                    p95_ms=item.p95_ms,
+                    fps=item.fps,
+                    peak_memory_mb=item.peak_memory_mb,
+                    end_to_end_ms=e2e_ms,
+                    end_to_end_fps=round(1000.0 / e2e_ms, 2),
+                )
+            )
+        else:
+            results.append(item)
     report = BenchReport(
         platform=f"{sys.platform}-{platform.machine()}",
         device=str(target_device),
@@ -246,6 +373,7 @@ def benchmark_latency(
         warmup=n_warmup,
         iters=n_iters,
         results=results,
+        encoder_stats=encoder_stats,
     )
     if out_dir is not None:
         out_path = Path(out_dir)

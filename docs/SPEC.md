@@ -1,6 +1,6 @@
 # SPEC.md — reality-view-zero 项目规格
 
-> 状态：v1（初稿）　项目名：`reality-view-zero`　包名：`rvz`　Python ≥ 3.11、< 3.16　布局：uv + src-layout
+> 状态：v1 已完成（Linux G0–G7 全通过；v2 规划已落盘 §13）　项目名：`reality-view-zero`　包名：`rvz`　Python ≥ 3.11、< 3.16　布局：uv + src-layout
 > 阅读顺序：**SPEC.md（做什么）→ ARCH.md（怎么组织）→ AGENTS.md（怎么协作）**
 > 标注约定：「（初值）」= 起始取值，首次实测后允许修订并记入 §12；「（未核实）」= 凭已有知识写的，必须在 M0 验证。
 
@@ -149,7 +149,7 @@ plucker = [d_B, o_B × d_B]   # 6 维
 - 上下文 token：4 相机 × 步 `{t, t−1}`，每个 token = 投影后的特征 + 该 patch 的 Plücker 嵌入 + 相机/时间嵌入。
 - 注入方式：目标 token 对上下文 token 做 cross-attention；时间步用 AdaLN。
 - **输出为去噪后的图像 x̂（x-prediction）。不得直接预测像素空间的速度场**（pMF 论文指出会严重失败）。
-- 参数量：Linux 主线约 30–40M，Mac 调试约 3–5M（均为估计）。
+- 参数量：Linux 主线 `512/12/8` 实测约 **71.7M**（启用时间递归 `use_prev=True` 约 **72.2M**），Mac 调试 `256/4/4` 约 **6.8M**（原估计 30–40M / 3–5M，因 DiT 含 Cross-Attention 与 AdaLN-Zero 投影层）。
 
 ### 5.3 条件（FR-MOD-3）
 - **射线嵌入**：见 §2.5，目标（无人机）与每个上下文 token 都带。
@@ -210,20 +210,21 @@ plucker = [d_B, o_B × d_B]   # 6 维
 | 消融 | 去位姿条件 / 去时间上下文 / 去递归 / 去 camera dropout / 冻结 vs LoRA |
 
 ### 7.3 分桶
-因 FR-SIM-6 将无人机固定在严格正后方（无前/左/右象限变化），按以下维度分桶并分别报告：
-- **跟随距离**：近 / 中 / 远（含弹簧臂缩短段，例如 `<1.2 m`、`1.2–1.8 m`、`≥1.8 m`，初值）。
-- **无人机高度**：低 / 中 / 高（例如 `<0.6 m`、`0.6–1.0 m`、`≥1.0 m`，初值）。
-- **小车转弯角速度（步级 `|Δyaw|`）**：直行 / 缓弯 / 急弯（例如 `<2°/步`、`2–6°/步`、`≥6°/步`，初值；episode 级可参考 `meta_json.diagnostics.max_step_yaw_deg`）。
-- **弹簧臂与遮挡状态**：正常跟随 / 触发弹簧臂缩短 / 触发遮挡物隐藏（对应 `meta_json.diagnostics`）。
+因 FR-SIM-6 将无人机固定在严格正后方（无前/左/右象限变化），按以下四个维度分桶并分别报告（2026-11-27 依据 100-seed 实测分布修订边界，见 §12.1；零样本桶显式输出 `count=0, metrics=null`）：
+- **跟随距离**：近 `<1.40 m`（对应弹簧臂缩短段）/ 中 `1.40–1.80 m` / 远 `≥1.80 m`。
+- **无人机高度**：低 `<0.80 m` / 中 `0.80–1.05 m` / 高 `≥1.05 m`。
+- **小车转弯角速度（步级 `|Δyaw|`）**：直行 `<2°/步` / 缓弯 `2–6°/步` / 急弯 `≥6°/步`（episode 级可参考 `meta_json.diagnostics.max_step_yaw_deg`）。
+- **弹簧臂与遮挡状态**：`normal` / `spring_arm_shortened` / `occlusion_hidden`（对应 `meta_json.diagnostics`）。
 
-### 7.4 递归漂移
-对同一无人机轨迹滚动推理 `K=10` 步，报告各步 LPIPS 曲线。
+### 7.4 递归漂移与时序闪烁
+对同一无人机轨迹滚动推理 `K=10` 步，报告各步 LPIPS 曲线、漂移比 `stepK / step1` 与**时序闪烁**（相邻帧预测差分与真值差分的 L1 误差 `temporal_flicker_l1` 及变化幅度比 `temporal_flicker_ratio`），并支持 `--drop-cams 1/2` 丢相机压力滚动测试。
 
 ### 7.5 延迟（FR-EVL）
-batch=1；预热 10 次，测 50 次；计时前后做设备同步；报告 1/2/4/50 步的均值±标准差；CUDA 额外报告峰值显存。**每台机器单独报告**。
+batch=1；预热 10 次，测 50 次；计时前后做设备同步；报告 1/2/4/50 步的均值±标准差；CUDA 额外报告峰值显存；支持 `--include-encoder` 同步测量 4 路小车相机在线编码耗时并报告**端到端延迟与 FPS**。**每台机器单独报告**。
 
 ### 7.6 产物
-`runs/<name>/report.json` + 对比图（上下文 4 图 | 预测 | 真值 | 差异）。
+- 单次评估：`runs/<name>/report.json`（可选含四维分桶 `buckets`）或 `rollout_report.json`；单样例对比图（上下文 4 图 | 预测 | 真值 | 差异）与滚动条带图。
+- 综合汇总（`rvz report`）：`report.json`、`summary.md`、`drift_curves.png`、`pareto_steps.png`、`qualitative_grid.png`。
 
 ---
 
@@ -267,8 +268,9 @@ batch=1；预热 10 次，测 50 次；计时前后做设备同步；报告 1/2/
 | `cache-feats` | 缓存编码器特征（幂等，manifest 校验） |
 | `train` | 训练（`--stage`、`--run`、`--resume`、`--overfit-episode`） |
 | `sample` | 用 checkpoint 对指定 episode 采样并保存图片 |
-| `eval` | 评估（`--steps 1,2,4,50`），输出 `report.json` |
-| `bench` | 延迟与显存测试 |
+| `eval` | 评估（`--steps 1,2,4,50`、`--rollout 10`、`--buckets`、`--ablation`、`--drop-cams`），输出 `report.json` / `rollout_report.json` |
+| `bench` | 延迟与显存测试（支持 `--include-encoder` 测量端到端编码+生成耗时） |
+| `report` | 按清单 JSON 汇总主表、消融表、分桶表、滚动漂移曲线、延迟帕累托图与定性对比图（输出 `summary.md` + `report.json` + PNG） |
 
 所有子命令统一接收 `--config`，并支持 `--set a.b.c=value` 覆盖配置。
 
@@ -307,15 +309,15 @@ batch=1；预热 10 次，测 50 次；计时前后做设备同步；报告 1/2/
 
 | 里程碑 | 交付物 | 退出条件 | 依赖 |
 |---|---|---|---|
-| **M0 环境与可行性** | `pyproject.toml`（uv，平台标记的 torch 源）、`config.py`、`device.py`、`doctor.py` | G0；§12.2 的未决问题逐项有结论 | — |
-| **M1 仿真与数据管线** | `geometry.py`、`sim/*`、`data/schema.py`、`gen-data`、`viz-episode`、`viewer`、对应测试 | G1 | M0 |
-| **M2 特征缓存与基线** | `models/encoder.py`、`data/features.py`、`data/dataset.py`、`cache-feats`、`regress` 阶段、`evaluate/metrics.py` 与基线 | G2 | M1 |
-| **M3 flow matching** | `models/rays.py`、`models/generator.py`、`models/sampler.py`、`train/*`（`fm`）、`sample` | G3 | M2 |
-| **M4 时间递归** | `fm_rec` 阶段、滚动推理、漂移评估 | G4 | M3 |
-| **M5 MeanFlow** | `meanflow` 阶段（`pmf`/`emf`）、少步采样、`bench` | G5 | M4 |
-| **M6 自监督微调** | `lora` 阶段、`aux_cross_cam`、冻结 vs LoRA 对照 | G6 | M5 |
-| **M7 评估与报告** | `eval` 全功能、分桶、报告与图 | G7 | M6 |
-| **M8（可选扩展）** | RoboCasa 适配器（独立环境，输出同 schema）、224 分辨率、2–4 帧小片段输出、Self-Forcing 式滚动训练 | 各自单独立项 | M7 |
+| **M0 环境与可行性** | `pyproject.toml`（uv，平台标记的 torch 源）、`config.py`、`device.py`、`doctor.py` | ✅ G0（双平台通过） | — |
+| **M1 仿真与数据管线** | `geometry.py`、`sim/*`、`data/schema.py`、`gen-data`、`viz-episode`、`viewer`、对应测试 | ✅ G1（双平台通过，Linux 刷新至 `small_warehouse` 200 eps） | M0 |
+| **M2 特征缓存与基线** | `models/encoder.py`、`data/features.py`、`data/dataset.py`、`cache-feats`、`regress` 阶段、`evaluate/metrics.py` 与基线 | ✅ G2（双平台通过） | M1 |
+| **M3 flow matching** | `models/rays.py`、`models/generator.py`、`models/sampler.py`、`train/*`（`fm`）、`sample` | ✅ G3（Linux 通过；Mac 暂停） | M2 |
+| **M4 时间递归** | `fm_rec` 阶段、滚动推理、漂移评估 | ✅ G4（Linux 通过；Mac 暂停） | M3 |
+| **M5 MeanFlow** | `meanflow` 阶段（`pmf`/`emf`）、少步采样、`bench` | ✅ G5（Linux 通过；Mac 暂停） | M4 |
+| **M6 自监督微调** | `lora` 阶段、`models/aux.py`（`aux_cross_cam`）、冻结 vs LoRA 三方同预算对照 | ✅ G6（Linux 通过；按 3% 门槛保留冻结版为 v1 最终模型） | M5 |
+| **M7 评估与报告** | `evaluate/{metrics,buckets,rollout,charts,report}.py`、`rvz report`、全量 `val`/`test` 主表/5 项消融/四维分桶/滚动闪烁/定性图 | ✅ G7（Linux 通过，v1 收官） | M6 |
+| **v2（M8–M10）** | 高分辨率 224/256 + 实时 `viewer --checkpoint`、动态/随机化障碍打破单布局记忆、360° 自由机位与长程 Self-Forcing | 详见 **§13 v2 阶段规划**（G8–G10） | M7 |
 
 ---
 
@@ -352,33 +354,62 @@ batch=1；预热 10 次，测 50 次；计时前后做设备同步；报告 1/2/
 | 2026-11-27 | M4；§5.2–5.3、§6.1、§7.4、§9、§11.1 G4；ARCH §5.3–5.6 | ① M4 时间递归交付：`config.py` 新增 `train.prev_noise_max=0.7`、`train.p_drop_prev=0.2`、`eval.rollout_steps=10`、`eval.prev_noise_infer=0.15`；`data/dataset.py` 在 `Sample`/`SampleBatch` 新增目标 Base 系上一帧无人机位姿 `prev_T`（不改 schema v2）与 `trajectories()`、`O(1)` `find_index`；`models/generator.py` 实现 `add_prev_noise` 与 `Generator(use_prev=True)`（256 个 `prev` patch token 带 `rays_prev` 与噪声等级嵌入拼入 Cross-Attention KV，`prev_mask` 保证首步 `prev=None` 与训练丢弃严格等价，100% 兼容 M3 `fm` checkpoint）；`train/loop.py` 接入 `--stage fm_rec` 与可选 `--init-from` 热启动；`evaluate/metrics.py`、`evaluate/report.py` 与 `cli.py` 新增批并行 `evaluate_rollout`（`rvz eval --rollout 10`）和 3×K 滚动对比条带图导出（`rvz sample --rollout-steps 10`）；② 产出 `runs/gates/G4_linux.json`（RTX 5060 Ti 16G）：单 episode `seed=2` 从头训 1200 步 10 步滚动 `start=1` LPIPS `0.0807→0.0753`（ratio `0.933`）、`start=15` `0.0975→0.0979`（ratio `1.005`）；D1 全量热启动训 4000 步（`0.393s/step`，72.2M 参数）在 `val` 全部 90 条轨迹 50 步采样 EMA：`start=1` LPIPS `0.2192→0.2114`（ratio `0.964` ≤ 1.3，均值 `0.2130` 优于无递归 `fm` `0.2495`）、`start=15` LPIPS `0.2106→0.2027`（ratio `0.963` ≤ 1.3，均值 `0.2049` 优于 `fm` `0.2402`）；同权重消融 `prev_noise=0.15` 在 k2–k10 全部 9 步优于纯噪 `1.0`（均值 `0.2130` vs `0.2139`）；已导出并目检 `seed=10000`、`seed=10008` 的 10 步滚动对比条带图；默认测试 101 passed、`ruff` 全通过；Mac D0 复验待运行 | 完成 M4 时间递归里程碑并通过 G4（linux）；无新增运行依赖，验收阈值（1.3×）与 schema v2 不变 |
 | 2026-11-27 | M5；§5.4、§6.1–6.2、§7.5、§9、§11.1 G5；ARCH §2、§5.1/§5.4–5.6、§8 | ① M5 MeanFlow 交付：`config.py` 新增 `meanflow_variant`（`pmf`/`emf`）、`meanflow_flow_ratio=0.5`、`meanflow_t_eps=0.05`、`meanflow_emf_alpha=0.5`、`meanflow_adaptive_p=1.0`、`meanflow_adaptive_c=0.05`、`meanflow_use_prev=False` 与 `EvalConfig` 校验；`device.py` 新增 `reset_peak_memory`/`peak_memory_mb`/`device_name`；`models/generator.py` 对齐区间步长 `dt = r - t`（`0 <= t <= r <= 1`）并公开 `sample_camera_mask`/`cam_mask` 使主前向与子批次 JVP/半群共享相机丢弃掩码；`models/sampler.py` 实现 MeanFlow 少步采样（1/2/4/N 步）；`train/losses.py` 与 `train/loop.py` 接入 `--stage meanflow`（`pmf` 用 `torch.func.jvp` + 数学注意力，`emf` 用单次无 JVP 半群欧拉凸组合，共用尺度归一化自适应损失权重 `w = (c / (e + c))^p` 抑制高频正弦时间嵌入引起的 JVP 尖峰发散）；新增 `evaluate/bench.py` 与 `rvz bench` 延迟显存基准，`evaluate/metrics.py` 与 `cli.py` 支持 `rvz eval --steps 1,2,4,50` 多步评估及按 `model.use_prev` 自动启用递归滚动；② 产出 `runs/gates/G5_linux.json`（RTX 5060 Ti 16G）：`seed=2` 过拟合热启动 600 步 `pmf`（`0.406s/step`）1/2/4/50 步 LPIPS `0.0355/0.0334/0.0329/0.0331`、`emf`（`0.279s/step`）`0.0335/0.0312/0.0307/0.0309`；D1 全量热启动自 `g3_d1_fm` 训练 `pmf` 4000 步（`0.638s/step`，71.7M 参数），全量 `val`（`n=3510`，EMA）1/2/4/50 步 LPIPS 为 `0.1581 / 0.1607 / 0.1722 / 0.2038`（4 步较 `fm` 50 步 `0.2454` 降低 29.82%、较 `fm` 4 步 `0.2092` 降低 17.67%，PSNR `22.78 dB`、SSIM `0.7362`），已导出并目检 `seed=10000`、`seed=10008` 的 1 步与 4 步对比图；Linux `rvz bench`（`batch=1`、warmup=10、iters=50）1/2/4/50 步为 `4.92 / 9.63 / 19.02 / 234.25 ms`（4 步 `52.6 fps`，加速 12.32×，峰值显存 `437.9 MiB`）；递归模型（72.2M）4 步为 `20.73 ms`（`48.2 fps`，`442.9 MiB`）；默认测试 112 passed、`ruff` 全通过；按用户指示暂停 Mac 侧测试，M5 及后续里程碑统一在 Linux 完成验证（仍保持设备无关与 `mac_debug.yaml` 兼容） | 完成 M5 MeanFlow 少步生成与基准测试里程碑并通过 G5（linux）；引入尺度归一化自适应权重解决 1000× 正弦时间嵌入在 JVP 下的高频导数尖峰发散问题，按 §10 拆分 `evaluate/bench.py` 控制单文件体量；无新增运行依赖，验收阈值（≤10% 退化）与 schema v2 不变 |
 
+| 2026-11-27 | Phase 0；§7.3、§7.5、§11.1 G1；`config.py`/`loop.py`/`bench.py` | ① 为训练循环新增 `train.lr_schedule`（`constant`/`cosine`、`warmup_steps`、`min_lr_ratio`）与 resume 曲线对齐；② 为 `rvz bench` 新增 `--include-encoder` 端到端测速（含 4×128 DINOv3-B 在线编码）：冻结编码器 `4.06 ms`，递归模型 1/2/4/50 步端到端 `9.40 / 14.53 / 24.59 / 267.21 ms`（1 步 `106.4 fps`，4 步 `40.7 fps`，`773.9 MiB`）；③ 补齐 `data/raw` 至 `val` 100 eps（`10000:10100`）+ 独立 `test` 100 eps（`20000:20100`）并缓存全量 500 eps DINOv3-B 特征，按 `small_warehouse` 刷新 `runs/gates/G1_linux.json`（200 eps 零重采样，最大重投影误差 `0.4928 px`，Linux 4-worker EGL 吞吐 `1090.8 帧/s`，`3.90 ep/s`）；④ 同 10k 步预算（热启动自 `g3_d1_fm` + 4000 步 cosine LR）对照：`v1_d1_mf_emf_rec`（免 JVP + 递归，1/2/4/50 步 val30 LPIPS `0.1588/0.1609/0.1712/0.1987`，滚动 4 步 `0.1748`）全面优于 `v1_d1_mf_pmf_rec`（`0.1596/0.1614/0.1728/0.2038`，`0.1763`）与 `v1_d1_fm_10k`（`0.1630/0.1629/0.1729/0.2067`，`0.2107`）且训练快 37%，选定 `emf + use_prev=True` 为 M6 底座 | 统一训练/测速基准、刷新 Linux G1、并为 M6 选定最优少步递归底座；无新增运行依赖，schema v2 不变 |
+| 2026-11-27 | M6；§5.1、§6.1、§6.3、§11.1 G6；ARCH §2、§5.4–5.6 | ① M6 自监督与 LoRA 交付：新增 `models/aux.py`（`CrossCamPredictor` 跨视角特征预测头）；`models/encoder.py` 新增 `encode_online`、`encode_frozen`（`disable_adapter` 与冻结主干逐比特一致）、`enable_gradient_checkpointing`（`use_reentrant=False`）与轻量 LoRA 状态字典；`train/losses.py` 实现维度无关余弦距离 `loss_aux_cross_cam`；`train/loop.py` 接入 `--stage lora`（双学习率、LoRA EMA、仅存轻量适配器权重、在线 2 帧编码默认 `t-1` stop-grad）；评估/采样/测速全链路兼容 `lora` checkpoint；② 产出 `runs/gates/G6_linux.json`：`seed=2` 过拟合 300 步验证梯度回传与显存安全（16G `batch=32` 峰值 `11.0 GiB`，aux 余弦距离 `0.9878→0.1293`，1/4 步 LPIPS `0.0652/0.0623`）；D1 同底座 + 同 3000 步 cosine LR 三方对照，全量 100-ep `val`（`n=11,700`）EMA：`frozen_ctrl` 1/2/4 步 `0.1538/0.1554/0.1649`、`lora` `0.1529/0.1545/0.1639`（−0.61%）、`lora_aux`（`weight=0.05`）`0.1515/0.1526/0.1616`（−1.54%/−1.80%/−2.00%，滚动 4 步 `0.1648` vs `0.1684`，−2.11%）；③ 严格按 G6 ≥3% 门槛裁决，保留冻结版 `runs/g6_d1_frozen_ctrl/ckpt/latest.pt` 作为 v1 最终结果，默认测试 117 passed、`ruff` 全通过 | 完成 M6 并验证 LoRA 与 `aux_cross_cam` 有效性，同时严守红线不静默放宽 3% 门槛；无新增运行依赖，schema v2 不变 |
+| 2026-11-28 | M7 & Phase 3；§5.2、§7.3–7.6、§9、§11.2、§12.2、§13；ARCH §2、§5、§8、§10–11 | ① 评估模块重构与扩展：拆分 `evaluate/{buckets,rollout,charts}.py`，新增 §7.3 四维分桶（依据 100-seed 实测分布修订距离 `<1.40/1.40–1.80/≥1.80 m`、高度 `<0.80/0.80–1.05/≥1.05 m`、角速度 `<2/2–6/≥6°/步`、弹簧臂/遮挡状态，零样本桶显式输出 `null`）、时序闪烁（`temporal_flicker_l1`/`ratio`）、评估期与训练期条件消融开关（`no_pose`/`no_time`/`drop_1cam`/`drop_2cam`）、丢相机滚动压力测试（`--drop-cams`）与纯 Pillow `rvz report` 综合报告生成；② 全量 `val`（100 eps，`n=11,700`）与独立 `test`（100 eps，`n=11,700`）验收通过，落盘 `runs/v1_report/` 与 `runs/gates/G7_linux.json`：官方 v1 最终模型 `v1_final_frozen`（72.2M）`test` 1/2/4 步 LPIPS `0.1519/0.1533/0.1626`（PSNR `24.08/23.67/23.26 dB`，SSIM `0.7727/0.7694/0.7606`，无 `val` 过拟合），RTX 5060 Ti 端到端 1 步 `9.23 ms (108.3 fps)` / 4 步 `23.92 ms (41.8 fps)`（`773.9 MiB`）；完成全部 5 项消融（含 3 组 4000 步重训消融：`no_pose` `0.1714→0.3230` 量化 Plücker 射线贡献 46.9% LPIPS 降幅及单仓库先验下界；`no_time` `0.1714→0.1719` 揭示 5 cm 帧间位移信息有限；`p_drop=0.0` 干净 4 相机 `0.1652` 略优但丢 1/2 相机分别退化 +4.0%/+5.4%）；③ 同步 §5.2 实测参数量、§12.2 Linux G0 已验证项，并新增 **§13 v2 阶段规划**（v2-M8 高分+实时交互、v2-M9 动态障碍破除单布局记忆、v2-M10 360° 自由机位+长程 Self-Forcing）；默认测试 120 passed、`ruff` 全通过 | 完成 M7 与 v1 全流程收官（Linux G0–G7 全通过），并将经 v1 消融实证驱动的 v2 路线正式落盘；无新增运行依赖，schema v2 不变 |
+
 ### 12.2 M0 必须解决的未决问题（均对应 `doctor` 检查项）
 
-> 结论标注：「✅ darwin」= 2026-11-25 在 Mac M1 Pro（macOS 26，arm64）实测通过，数据见 `runs/gates/G0_darwin.json`；「待运行」= 尚未在该平台执行，不得视为已验证。Linux 统一复核命令：`uv sync && uv run rvz doctor --download`。
+> 结论标注：「✅ darwin」= 2026-11-25 在 Mac M1 Pro（macOS 26，arm64）实测通过（`runs/gates/G0_darwin.json`）；「✅ linux」= 2026-11-25 在 Linux x86_64 + RTX 5060 Ti 16G 实测通过（`runs/gates/G0_linux.json`）。
 
 1. MuJoCo 离屏渲染在 Mac（cgl）与 Linux（EGL）上能否各出一张图。
-   → ✅ darwin：固定相机与自由相机均出图，像素统计正常。Linux（EGL）：待运行。
+   → ✅ 双平台（darwin + linux）：固定相机与自由相机均出图，像素统计正常。
 2. 自由相机方位角扫 0–360° 无花屏；位姿读出与重投影误差 ≤ 2 像素。
-   → ✅ darwin：24 个视角（12 方位 × 2 俯仰）无花屏，最大重投影误差 **0.885 像素**（GL 约定闭环，与官方 `compute_camera_matrix` 公式一致）。附带发现：`mjvCamera.elevation` **负值 = 俯视**（已记入 FR-SIM-9）。Linux：待运行。
+   → ✅ 双平台：24 个视角（12 方位 × 2 俯仰）无花屏，最大重投影误差 darwin **0.885 px**、linux **0.856 px**。附带发现：`mjvCamera.elevation` **负值 = 俯视**（已记入 FR-SIM-9）。
 3. M0 最小场景的固定相机与自由相机内参一致；离屏缓冲尺寸足够（M1 左右侧方相机的独立广角参数另由 schema v2 与集成测试覆盖）。
-   → ✅ darwin：M0 最小场景 `fovy` 均为 90°；离屏缓冲 640×480 ≥ 128×128。M1 前后/自由相机 90°、左右相机 120° 下倾 15° 已实测；Linux：待运行。
+   → ✅ 双平台：M0 最小场景 `fovy` 均为 90°；离屏缓冲 640×480 ≥ 128×128；M1 前后 90° / 左右 120° 下倾 15° 已在双平台实测通过。
 4. 128×128 渲染吞吐（单进程 / 多进程，两台机器）。
-   → ✅ darwin：单进程 **约 517 fps**（50 帧，含 `update_scene`）；spawn 2 worker 各约 88–92 fps。Linux：待运行。
+   → ✅ 双平台：darwin 单进程 **约 517 fps**（spawn 2 worker 各约 88–92 fps）；linux EGL 单进程 **7149.8 fps**（spawn 2 worker 各 2181–2640 fps）；M1 `small_warehouse` 4-worker 完整录制吞吐 darwin `952.4 帧/s`、linux `1090.8 帧/s`（`3.90 ep/s`）。
 5. 多进程渲染在两个平台上都稳定。
-   → ✅ darwin：spawn 2 worker × 10 帧正常出图。Linux：待运行。
+   → ✅ 双平台：spawn 多 worker 正常出图且 M1 200+ episode 生成稳定。
 6. 同一场景同一位姿跨平台像素差异的量级。
    → ✅ 双平台（2026-11-25）：Mac（cgl）与 Linux（EGL）参考图自动对比，平均绝对差 **0.138/255**，最大 **15/255**，相机位置差 **0 m**；差异集中在个别像素。
 7. DINOv3-B 前向在 MPS 与 CUDA 上可用；`transformers` 版本支持；HF 协议已同意。
-   → ✅ 双平台（darwin + linux）：transformers 5.24.1 提供 `DINOv3ViTModel`/`DINOv3ViTConfig`。**真实 DINOv3-B 权重与 HF 协议验证** ✅ linux（2026-11-25）：`rvz doctor --download` 下载 gated 仓库 `facebook/dinov3-vitb16-pretrain-lvd1689m` 成功，CUDA 前向正常，tokens shape=(1,201,768)（cls + 4 register + 196 patch）；实测本机 SOCKS 代理需 `socksio`（已列入依赖）。**MPS 真实权重前向** ✅ darwin（2026-11-26，M2 实测）：本地缓存 `facebook/dinov3-vitb16-pretrain-lvd1689m`（revision `5931719e`）在 Mac M1 Pro MPS 上 128×128 前向通过（patch tokens `(2, 64, 768)` 全有限），并完成 D0 24 个 episode 离线特征缓存。
+   → ✅ 双平台（darwin + linux）：transformers 5.24.1 提供 `DINOv3ViTModel`/`DINOv3ViTConfig`。真实 gated 权重 `facebook/dinov3-vitb16-pretrain-lvd1689m`（revision `5931719e`）在 Linux CUDA（`tokens shape=(1,201,768)`）与 Mac M1 Pro MPS（`patch tokens (2,64,768)`）均已前向通过并完成特征缓存；SOCKS 代理依赖 `socksio` 已纳入依赖。
 8. 5060 Ti 上 PyTorch CUDA 算子可运行（无 `no kernel image` 错误）。
-   → 待运行：本机无 CUDA。Linux 需确认 torch 为 `+cu128` 构建（锁文件已含 cu128 索引条目）。
+   → ✅ linux：torch `2.11.0+cu128`（CUDA 12.8）在 RTX 5060 Ti（sm_120）上 matmul/conv/backward 及全部 M2–M7 训练/推理均正常。
 9. MPS 上 `torch.func.jvp` 是否可用。
-   → ✅ **可用**：MPS 上 jvp 与中心差分最大偏差 6.86e-04（fp32）。`pmf` 变体在 Mac 上不被 JVP 否决；`emf` 仍保留为备选（ADR-4）。
+   → ✅ 双平台：MPS 上 jvp 与中心差分最大偏差 `6.86e-04`（fp32），Linux CUDA 上 `1.53e-05`；同时实测 `emf` 免 JVP 变体在 D1 上精度与速度双优（v1 最终选定 `emf`）。
 10. 数据文件在两台机器间可无痛拷贝并读取。
     → ✅ 双平台：npz 压缩写入/读回一致（uint8/float32/字符串）；跨机实际拷贝已验证（`ref_linux.npz` 拷至 Mac 后读入并对比成功）。
 11. `uv sync` 在两个平台上都能解析并安装锁定的依赖。
     → ✅ 双平台：darwin（Python 3.11.15，torch 2.15.0、MuJoCo 4.0.1、transformers 5.24.1）与 linux（Python 3.11.16，torch 2.11.0+cu128、MuJoCo 4.0.1、transformers 5.24.1）`uv sync` 均成功；`uv.lock` 含 darwin arm64 与 linux x86_64 双平台解析。
 12. `lpips` 首次使用会下载权重：确认两台机器的下载与缓存路径。
-    → ✅ darwin：VGG 骨干下载与前向验证通过，缓存目录 `~/.cache/torch/hub/checkpoints`；已缓存时 `rvz doctor` 离线复验，未缓存需 `--download`。Linux：待运行。
+    → ✅ 双平台：VGG 骨干下载、缓存与离线复验均在 darwin（`~/.cache/torch/hub/checkpoints`）与 linux（`/home/halo/.cache/torch/hub`）通过。
 
 附加项（§8 未核实）：✅ darwin：`mps_bf16` 检查实测 **MPS bf16 matmul 可运行**（原"不支持"假设不成立）；MPS/CPU 训练策略保持 fp32 不变。
+
+---
+
+## 13. v2 阶段规划（M8–M10，下阶段启动）
+
+> 本节基于 v1（G0–G7）的实测结论制定，作为 v2 开发起点。**所有 v2 变更不得破坏 v1 离线单测与现有 schema v2 数据读取能力**；涉及 episode 新字段时按约定升至 `schema v3`。
+
+### 13.1 来自 v1 实测的关键设计依据
+1. **单仓库静态视觉先验显著**：M7 训练期 `ab_train_no_pose`（完全屏蔽射线）仍达到 LPIPS `0.3230`（远优于 `copy_nearest_cam` `0.5986`），且 `val→train` 最近邻位姿距离中位数仅 3.3 cm；说明 v1 在单一静态仓库里已接近几何+记忆上限，必须通过动态物体与随机摆放检验真正的跨场景多视角几何推理。
+2. **短间隔 `t-1` 上下文收益极小**：M7 `ab_train_no_time` 仅退化 +0.3%，因 `dt=0.1s × 0.5 m/s = 5 cm` 视差微弱且无动态物体；v2 需增大历史跨度（如 `{t-k, t}` 多尺度历史）并在动态物体场景下重验时序价值。
+3. **`emf` + 递归 + `p_drop` 退火是最优训练底座**：免 JVP 的 `emf` 在精度与训练速度（快 37%）上全面优于 `pmf`；`p_drop=0.15` 显著提升缺相机抗压能力（+4%–5.4%），但对干净 4 相机有约 3.6% 精度代价，v2 可在训练末期将 `p_drop` 余弦退火至 `0.05`。
+4. **端到端延迟余量充足**：RTX 5060 Ti 上 128×128 端到端 1 步仅 `9.23 ms (108.3 fps)`、4 步 `23.92 ms (41.8 fps)`（仅占 `773.9 MiB` 显存），为 224/256 升分辨率与实时交互演示留出了充足算力空间；LoRA 部署前应调用 `merge_and_unload()` 消除 `2.45 ms` 未合并适配器开销。
+
+### 13.2 v2 里程碑与验收门槛草案（G8–G10，初值）
+
+| 里程碑 | 核心目标与交付物 | 验收门槛草案（初值） | 依赖 |
+|---|---|---|---|
+| **v2-M8 高分辨率与实时交互演示** | ① 升分辨率：编码器输入 `encoder.res=224`（14×14=196 token/cam，必要时启用 `pool_2x2` 或分级注意控制显存），目标无人机输出 `drone_res=256`（`patch=16` 维持 256 target tokens，或 `patch=8` 评估 1024 tokens 吞吐）；② 实时交互预览：`rvz viewer --checkpoint <ckpt>` 在 Tk 桌面窗口实现三栏实时对比（小车 4 路实时渲染 \| 真值无人机 \| 实时滚动生成），支持鼠标/键盘实时调节无人机距离/高度/俯仰（与 `sim` 保持解耦，推理钩子仅位于 `viewer`/`cli` 侧）；③ 若启用 LoRA 推理支持 `merge_and_unload()` 零额外开销部署 | **G8**：① 256×256 生成在独立 `test` 上视觉清晰度显著高于 128×128（近距货架文字/箱体边缘可辨，LPIPS ≤ 0.18 初值）；② RTX 5060 Ti 端到端含 4×224 编码 1–4 步推理帧率 ≥ 20 fps（≤ 50 ms/帧），峰值显存 ≤ 4 GiB；③ `rvz viewer --checkpoint` 连续运行 ≥ 200 步无泄漏、无卡死，实时改机位立即可见 | v1 M7 |
+| **v2-M9 动态障碍与随机化场景（破除单布局记忆）** | ① 在 `small_warehouse` 中按 `seed` 注入随机静态货箱/障碍组合、随机光照/贴图扰动，以及沿通道运动的动态物体（移动托盘车/行人箱体，记录逐帧物体包围盒/前景掩码，升至 `schema v3`）；② 构造严格的“未见物体组合 + 动态干扰” `val_ood` / `test_ood` 划分；③ 新增**前景动态物体区域 Masked LPIPS/PSNR** 指标；④ 增大上下文历史窗口（如 `{t-4, t}` 或 3 帧窗口）并在新场景下重验 `no_pose`、`no_time` 及 **LoRA + `aux_cross_cam`**（高分 + 动态外观下重新验证 G6 3% 门槛） | **G9**：① `schema v3` 校验全通过且向后兼容读取 `schema v2`；② 在未见障碍与动态物体 `test_ood` 上，完整模型前景区域 LPIPS 显著优于 `ab_train_no_pose`（相对降幅 ≥ 30%）与 `copy_nearest_cam`；③ 量化报告 `LoRA + aux_cross_cam` 在动态高分场景的真实增益，并证明 10 步滚动中动态物体运动连贯无重影 | v2-M8 |
+| **v2-M10 360° 自由机位与长程 Self-Forcing** | ① 放宽 FR-SIM-6 严格正后方限制，支持 360° 环绕方位角、侧视/斜前视与大俯仰跨度机位，恢复按象限（前/侧/后）分桶分析；② 探索 **Self-Forcing / 滚动展开训练**（训练期用模型自身前步预测而非真值加噪，或混合 scheduled sampling）以缩小 train-test 递归分布差距；③ 将滚动评估拉长至 **K = 30–50 步**，验证大视角切换 + 长程递归抗漂移与低闪烁 | **G10**：① 360° 未见机位（含侧视与斜前视）全象限分桶 LPIPS 均显著优于基线，无视角坍塌；② K=30 步滚动漂移比 `step30 / step1 ≤ 1.25`（初值），且 Self-Forcing 相对纯 teacher-forcing 递归在长程滚动与 `--drop-cams 1` 压力测试下 LPIPS 与 `temporal_flicker_l1` 均稳定改善 | v2-M9 |
+
+### 13.3 v2 工程约束与非目标延续
+- 仍坚持**无显式 3D 表示、无 VAE/RAE 解码器**的端到端像素空间 MeanFlow 路线；若在 256×256 上遇显存瓶颈，优先评估 `patch=16` 与 `encoder.pool_2x2`，不引入潜在空间解码器。
+- 仍保持 `rvz.sim` 不导入 `torch`、设备/精度经 `device.py`、不引入 Hydra/Lightning/wandb 等重框架。
+- 跨仿真器适配器（如 RoboCasa）继续保留为独立支线，通过 `schema v2/v3` npz 边界解耦接入。
