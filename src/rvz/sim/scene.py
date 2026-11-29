@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import replace
 from functools import cache
@@ -21,7 +22,40 @@ MIN_OFFSCREEN_BUFFER = 640
 _CAMERA_NEAR_SCALE = 0.001
 _WAREHOUSE_CLEARANCE_M = 0.85
 _WAREHOUSE_BOUNDS_GROUP = 3
+_SCENE_SEED_OFFSET = 3_000_017
+_PROP_MIN_SPACING_M = 1.65
+_PROP_WALL_MARGIN_M = 1.25
 _WAREHOUSE_ASSET = Path(__file__).with_name("assets") / "small_warehouse.zip"
+
+# 严禁使用高 R+B 低 G 的品红/紫色系，防止干扰车头发光品红灯标质心检测。
+_IN_DIST_PROP_PALETTES: tuple[tuple[tuple[float, float, float, float], tuple[float, float, float, float]], ...] = (
+    ((0.14, 0.38, 0.72, 1.0), (0.78, 0.42, 0.14, 1.0)),  # 钴蓝底座 + 橙棕箱体
+    ((0.10, 0.48, 0.44, 1.0), (0.68, 0.56, 0.24, 1.0)),  # 青绿底座 + 土黄箱体
+    ((0.28, 0.34, 0.42, 1.0), (0.18, 0.52, 0.68, 1.0)),  # 钢灰底座 + 天蓝箱体
+)
+_OOD_PROP_PALETTES: tuple[tuple[tuple[float, float, float, float], tuple[float, float, float, float]], ...] = (
+    ((0.72, 0.18, 0.16, 1.0), (0.86, 0.68, 0.16, 1.0)),  # 朱红底座 + 亮黄箱体
+    ((0.16, 0.54, 0.24, 1.0), (0.82, 0.32, 0.12, 1.0)),  # 翠绿底座 + 亮橙箱体
+    ((0.18, 0.22, 0.28, 1.0), (0.20, 0.68, 0.52, 1.0)),  # 深炭底座 + 薄荷绿箱体
+)
+_IN_DIST_PROP_SIZES: tuple[tuple[float, float, float], ...] = (
+    (0.66, 0.54, 0.68),
+    (0.76, 0.62, 0.84),
+    (0.58, 0.58, 0.96),
+)
+_OOD_PROP_SIZES: tuple[tuple[float, float, float], ...] = (
+    (0.46, 0.92, 0.76),
+    (0.88, 0.48, 1.08),
+    (0.52, 0.52, 1.18),
+)
+_IN_DIST_ACTOR_COLORS: tuple[tuple[float, float, float, float], ...] = (
+    (0.14, 0.42, 0.78, 1.0),
+    (0.80, 0.40, 0.12, 1.0),
+)
+_OOD_ACTOR_COLORS: tuple[tuple[float, float, float, float], ...] = (
+    (0.76, 0.16, 0.18, 1.0),
+    (0.16, 0.58, 0.28, 1.0),
+)
 _ROBOT_CAMERA_POSES = {
     "front": ((0.30, 0.0, 0.20), (0.0, -1.0, 0.0, 0.0, 0.0, 1.0)),
     "left": ((0.0, 0.20, 0.20), (1.0, 0.0, 0.0, 0.0, 0.0, 1.0)),
@@ -188,21 +222,39 @@ def _with_robot(root: ElementTree.Element, cfg: SimConfig) -> str:
     return ElementTree.tostring(root, encoding="unicode")
 
 
-def build_scene(seed: int, cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
-    """加载小型仓库布局与 MJCF 模型（按 cfg 缓存，seed 用于下游路径与机位采样）。"""
-    assert cfg.scene == "small_warehouse"
-    template, model = _warehouse_template(cfg)
-    return replace(template, seed=seed), model
+def _largest_free_component(occupied: np.ndarray) -> int:
+    """BFS 统计二维占用栅格最大空闲连通分量大小，避免随机障碍堵死主走廊。"""
+    free = ~occupied
+    rows, cols = free.shape
+    visited = np.zeros_like(free)
+    best = 0
+    for r in range(rows):
+        for c in range(cols):
+            if not free[r, c] or visited[r, c]:
+                continue
+            queue = deque([(r, c)])
+            visited[r, c] = True
+            count = 0
+            while queue:
+                cr, cc = queue.popleft()
+                count += 1
+                for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nr, nc = cr + dr, cc + dc
+                    if 0 <= nr < rows and 0 <= nc < cols and free[nr, nc] and not visited[nr, nc]:
+                        visited[nr, nc] = True
+                        queue.append((nr, nc))
+            if count > best:
+                best = count
+    return best
 
 
 @cache
-def _warehouse_template(cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
-    """仓库模型与布局只随 cfg 变化，按 cfg 缓存避免逐 episode 重复解压与编译。"""
+def _load_warehouse_archive() -> tuple[str, float, float, tuple[Box, ...], dict[str, bytes]]:
     with ZipFile(_WAREHOUSE_ASSET) as archive:
-        root = ElementTree.fromstring(archive.read("warehouse.xml"))
+        xml_text = archive.read("warehouse.xml").decode("utf-8")
         navigation = json.loads(archive.read("navigation.json"))
         assets = {name: archive.read(name) for name in archive.namelist() if name.endswith((".obj", ".png"))}
-    width, depth = navigation["size"]
+    width, depth = float(navigation["size"][0]), float(navigation["size"][1])
     boxes = tuple(
         Box(
             name=name,
@@ -213,9 +265,202 @@ def _warehouse_template(cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
         )
         for name, bounds in navigation["boxes"].items()
     )
+    return xml_text, width, depth, boxes, assets
+
+
+def _apply_appearance_randomization(root: ElementTree.Element, rng: np.random.Generator, prop_style_set: str) -> None:
+    scale_lo, scale_hi = (0.85, 1.15) if prop_style_set == "in_dist" else (0.75, 1.25)
+    headlight = root.find("visual/headlight")
+    if headlight is not None:
+        amb_gain = float(rng.uniform(scale_lo, scale_hi))
+        diff_gain = float(rng.uniform(scale_lo, scale_hi))
+        base_amb = np.array([float(v) for v in headlight.attrib.get("ambient", "0.38 0.38 0.38").split()])
+        base_diff = np.array([float(v) for v in headlight.attrib.get("diffuse", "0.32 0.32 0.32").split()])
+        headlight.attrib["ambient"] = _numbers(np.clip(base_amb * amb_gain, 0.20, 0.65))
+        headlight.attrib["diffuse"] = _numbers(np.clip(base_diff * diff_gain, 0.18, 0.60))
+
+    assets = root.find("asset")
+    if assets is not None:
+        tint = rng.uniform(scale_lo, scale_hi, size=3)
+        for mat in assets.findall("material"):
+            name = mat.attrib.get("name", "")
+            if name.startswith("mat_Ground") or name.startswith("mat_Wall") or name.startswith("mat_Shelf"):
+                # 为材质附加可控亮度与轻微色温扰动，保证画面既不过暗也保持纹理对比度。
+                local_tint = np.clip(tint * rng.uniform(0.92, 1.08, size=3), 0.55, 1.25)
+                mat.attrib["rgba"] = _numbers((*local_tint, 1.0))
+
+    worldbody = root.find("worldbody")
+    if worldbody is not None:
+        for light in worldbody.findall("light"):
+            pos = np.array([float(v) for v in light.attrib.get("pos", "0 0 8.5").split()])
+            pos[:2] += rng.uniform(-1.5, 1.5, size=2)
+            light.attrib["pos"] = _numbers(pos)
+            base_diff = np.array([float(v) for v in light.attrib.get("diffuse", "0.5 0.5 0.5").split()])
+            light_tint = np.clip(base_diff * rng.uniform(scale_lo, scale_hi, size=3), 0.25, 0.90)
+            light.attrib["diffuse"] = _numbers(light_tint)
+
+
+def _inject_static_props(
+    worldbody: ElementTree.Element,
+    width: float,
+    depth: float,
+    base_boxes: tuple[Box, ...],
+    cfg: SimConfig,
+    rng: np.random.Generator,
+) -> tuple[tuple[Box, ...], tuple[str, ...]]:
+    if cfg.num_static_props <= 0:
+        return base_boxes, ()
+
+    clearance = max(cfg.robot_radius, _WAREHOUSE_CLEARANCE_M)
+    base_occ = occupied_grid(width, depth, cfg.grid_resolution, clearance, base_boxes)
+    base_largest = _largest_free_component(base_occ)
+    free_cells = np.argwhere(~base_occ)
+    sizes_pool = _IN_DIST_PROP_SIZES if cfg.prop_style_set == "in_dist" else _OOD_PROP_SIZES
+    palettes = _IN_DIST_PROP_PALETTES if cfg.prop_style_set == "in_dist" else _OOD_PROP_PALETTES
+
+    placed_boxes: list[Box] = list(base_boxes)
+    placed_xy: list[np.ndarray] = []
+    prop_geoms: list[str] = []
+    for idx in range(cfg.num_static_props):
+        for _attempt in range(180):
+            cell = free_cells[int(rng.integers(len(free_cells)))]
+            cx = (float(cell[1]) + 0.5) * cfg.grid_resolution - width / 2.0
+            cy = (float(cell[0]) + 0.5) * cfg.grid_resolution - depth / 2.0
+            if abs(cx) > width / 2.0 - _PROP_WALL_MARGIN_M or abs(cy) > depth / 2.0 - _PROP_WALL_MARGIN_M:
+                continue
+            xy = np.array([cx, cy], dtype=np.float64)
+            if any(float(np.linalg.norm(xy - prev)) < _PROP_MIN_SPACING_M for prev in placed_xy):
+                continue
+            sx, sy, sz = sizes_pool[int(rng.integers(len(sizes_pool)))]
+            if bool(rng.integers(2)):
+                sx, sy = sy, sx
+            cand_box = Box(
+                name=f"rand_prop_{idx}",
+                kind="prop",
+                center=np.array([cx, cy, sz / 2.0], dtype=np.float32),
+                size=np.array([sx, sy, sz], dtype=np.float32),
+                rgba=np.ones(4, dtype=np.float32),
+            )
+            trial_boxes = (*placed_boxes, cand_box)
+            trial_occ = occupied_grid(width, depth, cfg.grid_resolution, clearance, trial_boxes)
+            if _largest_free_component(trial_occ) < max(64, int(0.72 * base_largest)):
+                continue
+
+            base_rgba, top_rgba = palettes[int(rng.integers(len(palettes)))]
+            base_h = sz * 0.34
+            top_h = sz - base_h
+            base_name = f"rand_prop_{idx}_base"
+            top_name = f"rand_prop_{idx}_top"
+            ElementTree.SubElement(
+                worldbody,
+                "geom",
+                {
+                    "name": base_name,
+                    "type": "box",
+                    "pos": _numbers((cx, cy, base_h / 2.0)),
+                    "size": _numbers((sx / 2.0, sy / 2.0, base_h / 2.0)),
+                    "rgba": _numbers(base_rgba),
+                    "contype": "0",
+                    "conaffinity": "0",
+                },
+            )
+            ElementTree.SubElement(
+                worldbody,
+                "geom",
+                {
+                    "name": top_name,
+                    "type": "box",
+                    "pos": _numbers((cx, cy, base_h + top_h / 2.0)),
+                    "size": _numbers((sx * 0.42, sy * 0.42, top_h / 2.0)),
+                    "rgba": _numbers(top_rgba),
+                    "contype": "0",
+                    "conaffinity": "0",
+                },
+            )
+            placed_boxes.append(cand_box)
+            placed_xy.append(xy)
+            prop_geoms.extend((base_name, top_name))
+            break
+    return tuple(placed_boxes), tuple(prop_geoms)
+
+
+def _inject_dynamic_actors(
+    worldbody: ElementTree.Element,
+    cfg: SimConfig,
+    rng: np.random.Generator,
+) -> tuple[str, ...]:
+    if cfg.num_dynamic_actors <= 0:
+        return ()
+    palette = _IN_DIST_ACTOR_COLORS if cfg.prop_style_set == "in_dist" else _OOD_ACTOR_COLORS
+    actor_names: list[str] = []
+    for idx in range(cfg.num_dynamic_actors):
+        accent = palette[(idx + int(rng.integers(len(palette)))) % len(palette)]
+        body_name = f"dyn_actor_{idx}"
+        body = ElementTree.SubElement(worldbody, "body", {"name": body_name, "pos": "0 0 0"})
+        ElementTree.SubElement(body, "freejoint", {"name": f"dyn_joint_{idx}"})
+        # 运动学载货推车 / AGV（底盘 + 轮组 + 货箱 + 推杆），高度 0.78m 便于在四路相机中清晰辨识运动方向。
+        parts = (
+            (f"{body_name}_chassis", "box", (0.0, 0.0, 0.14), (0.34, 0.22, 0.08), (0.20, 0.23, 0.27, 1.0)),
+            (f"{body_name}_cargo", "box", (0.03, 0.0, 0.44), (0.26, 0.18, 0.22), accent),
+            (f"{body_name}_cap", "box", (0.03, 0.0, 0.71), (0.20, 0.14, 0.05), (0.88, 0.86, 0.80, 1.0)),
+            (f"{body_name}_handle", "box", (-0.31, 0.0, 0.46), (0.025, 0.18, 0.26), (0.14, 0.16, 0.18, 1.0)),
+        )
+        for name, geom_type, pos, size, rgba in parts:
+            ElementTree.SubElement(
+                body,
+                "geom",
+                {
+                    "name": name,
+                    "type": geom_type,
+                    "pos": _numbers(pos),
+                    "size": _numbers(size),
+                    "rgba": _numbers(rgba),
+                    "contype": "0",
+                    "conaffinity": "0",
+                },
+            )
+        for side in (-1, 1):
+            for end, x in (("f", 0.22), ("b", -0.22)):
+                ElementTree.SubElement(
+                    body,
+                    "geom",
+                    {
+                        "name": f"{body_name}_wheel_{end}_{side}",
+                        "type": "cylinder",
+                        "pos": _numbers((x, side * 0.21, 0.06)),
+                        "size": "0.06 0.025",
+                        "xyaxes": "1 0 0 0 0 1",
+                        "rgba": "0.05 0.05 0.06 1",
+                        "contype": "0",
+                        "conaffinity": "0",
+                    },
+                )
+        actor_names.append(body_name)
+    return tuple(actor_names)
+
+
+def _compile_scene(
+    cfg: SimConfig,
+    seed: int | None,
+) -> tuple[Layout, mujoco.MjModel]:
+    xml_text, width, depth, base_boxes, assets = _load_warehouse_archive()
+    root = ElementTree.fromstring(xml_text)
     worldbody = root.find("worldbody")
     assert worldbody is not None
-    # 弹簧臂检测与位姿校验共用货架边界，保留货架空隙的真实可见性。
+
+    rng = np.random.default_rng((seed if seed is not None else 0) + _SCENE_SEED_OFFSET)
+    if cfg.randomize_scene and cfg.randomize_appearance:
+        _apply_appearance_randomization(root, rng, cfg.prop_style_set)
+
+    if cfg.randomize_scene:
+        boxes, static_prop_geoms = _inject_static_props(worldbody, width, depth, base_boxes, cfg, rng)
+        dynamic_actors = _inject_dynamic_actors(worldbody, cfg, rng)
+    else:
+        boxes = base_boxes
+        static_prop_geoms = ()
+        dynamic_actors = ()
+
+    # 弹簧臂检测与位姿校验共用全部静态障碍边界，保留原始货架空隙的真实可见性。
     for box in boxes:
         ElementTree.SubElement(
             worldbody,
@@ -233,7 +478,7 @@ def _warehouse_template(cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
     model = mujoco.MjModel.from_xml_string(_with_robot(root, cfg), assets)
     clearance = max(cfg.robot_radius, _WAREHOUSE_CLEARANCE_M)
     layout = Layout(
-        seed=0,
+        seed=0 if seed is None else seed,
         width=width,
         depth=depth,
         boxes=boxes,
@@ -245,6 +490,23 @@ def _warehouse_template(cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
         robot_radius=clearance,
         occupied=occupied_grid(width, depth, cfg.grid_resolution, clearance, boxes),
         min_path_length=required_path_length(cfg),
+        static_prop_geoms=static_prop_geoms,
+        dynamic_actors=dynamic_actors,
     )
     validate_layout(layout)
     return layout, model
+
+
+def build_scene(seed: int, cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
+    """加载小型仓库布局与 MJCF 模型；非随机化场景按 cfg 缓存，随机化场景按 seed 确定性生成。"""
+    assert cfg.scene == "small_warehouse"
+    if not cfg.randomize_scene:
+        template, model = _warehouse_template(cfg)
+        return replace(template, seed=seed), model
+    return _compile_scene(cfg, seed)
+
+
+@cache
+def _warehouse_template(cfg: SimConfig) -> tuple[Layout, mujoco.MjModel]:
+    """静态默认仓库模型与布局只随 cfg 变化，按 cfg 缓存避免逐 episode 重复解压与编译。"""
+    return _compile_scene(cfg, seed=None)

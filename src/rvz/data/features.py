@@ -14,8 +14,8 @@ from typing import Protocol
 import numpy as np
 import torch
 
-from rvz.config import SCHEMA_VERSION, EncoderConfig
-from rvz.data.schema import validate_episode
+from rvz.config import SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS, EncoderConfig
+from rvz.data.schema import parse_episode_meta, validate_episode
 from rvz.device import get_device
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ def feature_cache_dir(feats_dir: str | Path, cfg: EncoderConfig) -> Path:
     return Path(feats_dir) / f"{safe_id}_{cfg.res}{suffix}"
 
 
-def manifest_from_encoder(encoder: PatchEncoder) -> Manifest:
+def manifest_from_encoder(encoder: PatchEncoder, *, schema_version: int = SCHEMA_VERSION) -> Manifest:
     return Manifest(
         encoder_id=encoder.encoder_id,
         revision=encoder.revision,
@@ -90,7 +90,7 @@ def manifest_from_encoder(encoder: PatchEncoder) -> Manifest:
         mean=tuple(float(v) for v in encoder.mean),  # type: ignore[arg-type]  # 固定 3 通道均值
         std=tuple(float(v) for v in encoder.std),  # type: ignore[arg-type]  # 固定 3 通道标准差
         rvz_version=current_rvz_version(),
-        schema_version=SCHEMA_VERSION,
+        schema_version=schema_version,
     )
 
 
@@ -174,9 +174,9 @@ def load_manifest(
     manifest = _parse_manifest_json(manifest_path)
 
     rvz_version = current_rvz_version()
-    if manifest.schema_version != SCHEMA_VERSION:
+    if manifest.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
-            f"特征缓存 schema_version 不匹配：actual={manifest.schema_version} != expected={SCHEMA_VERSION}"
+            f"特征缓存 schema_version 不匹配：actual={manifest.schema_version} not in {SUPPORTED_SCHEMA_VERSIONS}"
         )
     if manifest.rvz_version != rvz_version:
         raise ValueError(f"特征缓存 rvz_version 不匹配：actual={manifest.rvz_version!r} != expected={rvz_version!r}")
@@ -257,17 +257,21 @@ def cache_features(
 
     raw_path = Path(raw_dir)
     out_path = Path(out_dir)
+    episodes = _list_raw_episodes(raw_path, seeds)
+    if not episodes:
+        raise FileNotFoundError(f"未在 {raw_path} 找到任何 ep_*.npz 文件")
+
+    with np.load(episodes[0][1], allow_pickle=False) as first_loaded:
+        first_meta = parse_episode_meta({name: first_loaded[name] for name in first_loaded.files})
+    ep_schema_version = int(first_meta["schema_version"])  # type: ignore[arg-type]
+
     out_path.mkdir(parents=True, exist_ok=True)
-    expected_manifest = manifest_from_encoder(encoder)
+    expected_manifest = manifest_from_encoder(encoder, schema_version=ep_schema_version)
     manifest_path = out_path / MANIFEST_FILENAME
     if manifest_path.exists():
         load_manifest(out_path, expected=expected_manifest)
     else:
         _write_manifest(out_path, expected_manifest)
-
-    episodes = _list_raw_episodes(raw_path, seeds)
-    if not episodes:
-        raise FileNotFoundError(f"未在 {raw_path} 找到任何 ep_*.npz 文件")
 
     target_device = device if device is not None else get_device()
     if isinstance(encoder, torch.nn.Module):

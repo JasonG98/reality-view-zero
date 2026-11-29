@@ -18,12 +18,20 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from rvz.config import Config, LrScheduleName, dump_config
-from rvz.data.dataset import SampleBatch, collate_samples, make_dataset
+from rvz.data.dataset import (
+    EpisodeDataset,
+    RolloutWindowDataset,
+    SampleBatch,
+    collate_rollout_windows,
+    collate_samples,
+    make_dataset,
+)
 from rvz.device import autocast_ctx, get_device, seed_everything
 from rvz.models.aux import CrossCamPredictor
 from rvz.models.encoder import FrozenEncoder
-from rvz.models.generator import Generator, GeneratorCondition, build_condition
+from rvz.models.generator import Generator, GeneratorCondition, add_prev_noise, build_condition
 from rvz.models.regress import RegressBaseline
+from rvz.models.sampler import sample as sample_generator
 from rvz.train.losses import (
     LpipsFn,
     LpipsLoss,
@@ -31,6 +39,7 @@ from rvz.train.losses import (
     meanflow_loss_breakdown,
     sample_fm_inputs,
     sample_prev_condition,
+    temporal_diff_loss,
     x_prediction_loss_breakdown,
 )
 
@@ -122,6 +131,14 @@ def lr_multiplier(
     return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
+def p_drop_at_step(step: int, total_steps: int, start_p: float, end_p: float) -> float:
+    """按 1-indexed 训练步计算相机丢弃率余弦退火值。"""
+    if total_steps <= 1:
+        return end_p
+    progress = min(1.0, max(0.0, (step - 1) / float(total_steps - 1)))
+    return end_p + 0.5 * (start_p - end_p) * (1.0 + math.cos(math.pi * progress))
+
+
 def _build_lr_scheduler(optimizer: torch.optim.Optimizer, cfg: Config) -> torch.optim.lr_scheduler.LambdaLR:
     return torch.optim.lr_scheduler.LambdaLR(
         optimizer,
@@ -135,12 +152,111 @@ def _build_lr_scheduler(optimizer: torch.optim.Optimizer, cfg: Config) -> torch.
     )
 
 
+def _prepare_train_condition(
+    batch: SampleBatch,
+    cfg: Config,
+    ctx_feats: torch.Tensor,
+    *,
+    prev_noisy: torch.Tensor | None,
+    prev_T: torch.Tensor | None,
+    prev_noise: torch.Tensor | None,
+    prev_mask: torch.Tensor | None,
+) -> GeneratorCondition:
+    ctx_T_tgt = batch.ctx_T_tgt
+    if cfg.train.ablation_no_time:
+        ctx_feats = ctx_feats[:, -1:].expand_as(ctx_feats)
+        ctx_T_tgt = ctx_T_tgt[:, -1:].expand_as(ctx_T_tgt)
+    cond = build_condition(
+        ctx_feats,
+        ctx_T_tgt,
+        batch.K_ctx,
+        batch.tgt_T,
+        batch.K_tgt,
+        encoder_res=cfg.encoder.res,
+        drone_res=cfg.sim.drone_res,
+        tgt_patch=cfg.model.patch,
+        prev=prev_noisy,
+        prev_T=prev_T,
+        prev_noise=prev_noise,
+        prev_mask=prev_mask,
+    )
+    if cfg.train.ablation_no_pose:
+        cond = GeneratorCondition(
+            ctx_feats=cond.ctx_feats,
+            rays_ctx=torch.zeros_like(cond.rays_ctx),
+            rays_tgt=torch.zeros_like(cond.rays_tgt),
+            prev=cond.prev,
+            rays_prev=torch.zeros_like(cond.rays_prev) if cond.rays_prev is not None else None,
+            prev_noise=cond.prev_noise,
+            prev_mask=cond.prev_mask,
+        )
+    return cond
+
+
+def _rollout_self_forcing_prev(
+    model: Generator,
+    window_batches: list[SampleBatch],
+    depth_k: int,
+    cfg: Config,
+    *,
+    sampler_kind: Literal["fm", "meanflow"],
+    noise_gen: torch.Generator,
+) -> torch.Tensor:
+    """在线自回归展开 `depth_k` 步，返回用于监督第 `depth_k` 步的自身预测前帧 `prev_gen`。"""
+    prev_gen: torch.Tensor | None = None
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for offset in range(depth_k):
+                step_batch = window_batches[offset]
+                assert step_batch.ctx_feats is not None
+                batch_n = step_batch.tgt_rgb.shape[0]
+                if offset == 0 or prev_gen is None:
+                    prev_noisy = None
+                    prev_T = None
+                    prev_noise = None
+                else:
+                    prev_noise = torch.full(
+                        (batch_n,), cfg.eval.prev_noise_infer, device=step_batch.tgt_rgb.device, dtype=torch.float32
+                    )
+                    prev_noisy = add_prev_noise(prev_gen, prev_noise, generator=noise_gen)
+                    prev_T = step_batch.prev_T
+                step_cond = _prepare_train_condition(
+                    step_batch,
+                    cfg,
+                    step_batch.ctx_feats,
+                    prev_noisy=prev_noisy,
+                    prev_T=prev_T,
+                    prev_noise=prev_noise,
+                    prev_mask=None,
+                )
+                prev_gen = sample_generator(
+                    model,
+                    step_cond,
+                    steps=cfg.train.self_forcing_sample_steps,
+                    kind=sampler_kind,
+                    generator=noise_gen,
+                )
+    finally:
+        if was_training:
+            model.train()
+    assert prev_gen is not None
+    return prev_gen.detach()
+
+
 def _infinite_batches(loader: DataLoader[SampleBatch]) -> Iterator[SampleBatch]:
     while True:
         yield from loader
 
 
+def _infinite_windows(loader: DataLoader[list[SampleBatch]]) -> Iterator[list[SampleBatch]]:
+    while True:
+        yield from loader
+
+
 def _build_stage_model(stage: StageName, cfg: Config, *, feat_dim: int, num_patches: int) -> TrainModel:
+    num_ctx_steps = len(cfg.data.ctx_offsets)
     if stage == "regress":
         return RegressBaseline(
             feat_dim=feat_dim,
@@ -148,6 +264,7 @@ def _build_stage_model(stage: StageName, cfg: Config, *, feat_dim: int, num_patc
             drone_res=cfg.sim.drone_res,
             dim=cfg.model.dim,
             heads=cfg.model.heads,
+            num_ctx_steps=num_ctx_steps,
         )
     if stage in _GENERATOR_STAGES:
         use_prev = (
@@ -172,6 +289,8 @@ def _build_stage_model(stage: StageName, cfg: Config, *, feat_dim: int, num_patc
             heads=cfg.model.heads,
             p_drop=cfg.model.p_drop,
             use_prev=use_prev,
+            hourglass_shallow=cfg.model.hourglass_shallow,
+            num_ctx_steps=num_ctx_steps,
         )
     raise ValueError(f"不支持的训练阶段：{stage!r}")
 
@@ -182,7 +301,7 @@ def _init_model_from_checkpoint(
     *,
     encoder: FrozenEncoder | None = None,
 ) -> None:
-    """从已有 checkpoint 热启动权重（优先使用 EMA），严格校验架构一致且只允许新增 prev_* 键缺失。"""
+    """从已有 checkpoint 热启动权重（优先使用 EMA），严格校验架构一致且只允许新增 prev_* 键缺失或 2->S 扩展。"""
     source_path = Path(init_from)
     if not source_path.exists():
         raise FileNotFoundError(f"init_from checkpoint 不存在：{source_path}")
@@ -193,9 +312,23 @@ def _init_model_from_checkpoint(
     source_meta = checkpoint["model_meta"]
     target_meta = model.model_meta()
     mismatched = [k for k in _INIT_ARCH_KEYS if source_meta.get(k) != target_meta.get(k)]
+    if source_meta.get("hourglass_shallow", 0) != target_meta.get("hourglass_shallow", 0):
+        mismatched.append("hourglass_shallow")
     if mismatched:
         raise ValueError(f"init_from 架构不匹配：{mismatched}")
-    weights = checkpoint["ema"] if checkpoint["ema"] is not None else checkpoint["model"]
+    raw_weights = checkpoint["ema"] if checkpoint["ema"] is not None else checkpoint["model"]
+    weights = dict(raw_weights)
+    src_ctx_steps = int(source_meta.get("num_ctx_steps", 2))
+    tgt_ctx_steps = int(target_meta.get("num_ctx_steps", 2))
+    if src_ctx_steps != tgt_ctx_steps:
+        if tgt_ctx_steps < src_ctx_steps:
+            raise ValueError(f"init_from 不支持缩减历史上下文步数：{src_ctx_steps} -> {tgt_ctx_steps}")
+        src_time_embed = weights["ctx_time_embed"]
+        # M8(2 步) -> M9(S 步) 热启动：将历史槽位复制为原 prev 嵌入，保持末位 curr 嵌入不变。
+        weights["ctx_time_embed"] = torch.cat(
+            [src_time_embed[:, :1].expand(-1, tgt_ctx_steps - 1, -1, -1, -1), src_time_embed[:, -1:]],
+            dim=1,
+        ).clone()
     incompatible = model.load_state_dict(weights, strict=False)
     if incompatible.unexpected_keys:
         raise ValueError(f"init_from 存在多余权重键：{incompatible.unexpected_keys}")
@@ -207,10 +340,12 @@ def _init_model_from_checkpoint(
         if lora_weights is not None:
             encoder.load_lora_state_dict(lora_weights)
     logger.info(
-        "从 %s（stage=%s, step=%s）热启动，新初始化递归参数 %d 个",
+        "从 %s（stage=%s, step=%s, ctx_steps %d->%d）热启动，新初始化递归参数 %d 个",
         source_path,
         source_stage,
         checkpoint["step"],
+        src_ctx_steps,
+        tgt_ctx_steps,
         len(incompatible.missing_keys),
     )
 
@@ -221,18 +356,28 @@ def _encode_lora_batch(
     *,
     grad_prev_frame: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """在线编码 `(B, 2, 4, 3, H, W)` 为 `(B, 2, 4, N, C)`，并单独返回当前步特征 `(B, 4, N, C)`。"""
+    """在线编码 `(B, S, 4, 3, H, W)` 为 `(B, S, 4, N, C)`，并单独返回当前步特征 `(B, 4, N, C)`。"""
     batch, num_steps, num_cams, channels, height, width = ctx_rgb.shape
-    assert num_steps == 2 and num_cams == 4 and channels == 3
-    prev_flat = ctx_rgb[:, 0].reshape(batch * num_cams, channels, height, width)
-    curr_flat = ctx_rgb[:, 1].reshape(batch * num_cams, channels, height, width)
-    feats_prev = encoder.encode_online(prev_flat, with_grad=grad_prev_frame).view(
-        batch, num_cams, encoder.num_patches, encoder.embed_dim
-    )
+    assert num_steps >= 2 and num_cams == 4 and channels == 3
+    if num_steps > 2 and not grad_prev_frame:
+        hist_flat = ctx_rgb[:, :-1].reshape(batch * (num_steps - 1) * num_cams, channels, height, width)
+        feats_hist = encoder.encode_online(hist_flat, with_grad=False).view(
+            batch, num_steps - 1, num_cams, encoder.num_patches, encoder.embed_dim
+        )
+    else:
+        hist_slices = [
+            encoder.encode_online(
+                ctx_rgb[:, idx].reshape(batch * num_cams, channels, height, width),
+                with_grad=grad_prev_frame,
+            ).view(batch, num_cams, encoder.num_patches, encoder.embed_dim)
+            for idx in range(num_steps - 1)
+        ]
+        feats_hist = torch.stack(hist_slices, dim=1)
+    curr_flat = ctx_rgb[:, -1].reshape(batch * num_cams, channels, height, width)
     feats_curr = encoder.encode_online(curr_flat, with_grad=True).view(
         batch, num_cams, encoder.num_patches, encoder.embed_dim
     )
-    return torch.stack([feats_prev, feats_curr], dim=1), feats_curr
+    return torch.cat([feats_hist, feats_curr.unsqueeze(1)], dim=1), feats_curr
 
 
 def run(
@@ -361,18 +506,44 @@ def run(
 
     loader_gen = torch.Generator().manual_seed(cfg.train.seed + start_step)
     noise_gen = torch.Generator().manual_seed(cfg.train.seed + 100003 + start_step)
-    batch_size = min(cfg.train.batch, len(dataset))
-    loader: DataLoader[SampleBatch] = DataLoader(
-        dataset,  # type: ignore[arg-type]  # collate_samples 将 Sample 聚合为 SampleBatch
-        batch_size=batch_size,
-        shuffle=True,
-        drop_last=False,
-        num_workers=cfg.train.num_workers,
-        persistent_workers=cfg.train.num_workers > 0,
-        collate_fn=collate_samples,
-        generator=loader_gen,
+    use_self_forcing = (
+        stage in ("fm_rec", "meanflow")
+        and cfg.train.self_forcing_prob > 0.0
+        and isinstance(model, Generator)
+        and model.use_prev
     )
-    batches = _infinite_batches(loader)
+    if stage == "lora" and cfg.train.self_forcing_prob > 0.0:
+        raise ValueError("M10 Self-Forcing 仅支持 fm_rec / meanflow 阶段（不支持 lora 在线编码窗口）")
+    if use_self_forcing:
+        assert isinstance(dataset, EpisodeDataset)
+        window_ds = RolloutWindowDataset(dataset, window_len=cfg.train.self_forcing_rollout_len)
+        batch_size = min(cfg.train.batch, len(window_ds))
+        window_loader: DataLoader[list[SampleBatch]] = DataLoader(
+            window_ds,  # type: ignore[arg-type]
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=False,
+            num_workers=cfg.train.num_workers,
+            persistent_workers=cfg.train.num_workers > 0,
+            collate_fn=collate_rollout_windows,
+            generator=loader_gen,
+        )
+        batches: Iterator[SampleBatch] | None = None
+        window_iter: Iterator[list[SampleBatch]] | None = _infinite_windows(window_loader)
+    else:
+        batch_size = min(cfg.train.batch, len(dataset))
+        loader: DataLoader[SampleBatch] = DataLoader(
+            dataset,  # type: ignore[arg-type]  # collate_samples 将 Sample 聚合为 SampleBatch
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=False,
+            num_workers=cfg.train.num_workers,
+            persistent_workers=cfg.train.num_workers > 0,
+            collate_fn=collate_samples,
+            generator=loader_gen,
+        )
+        batches = _infinite_batches(loader)
+        window_iter = None
     log_path = run_path / "log.jsonl"
     git_hash = _git_hash()
     versions = _runtime_versions()
@@ -381,131 +552,173 @@ def run(
     if aux_predictor is not None:
         aux_predictor.train()
     use_meanflow_loss = stage == "meanflow" or (stage == "lora" and cfg.train.lora_base_stage == "meanflow")
+    grad_accum = cfg.train.grad_accum_steps
+    base_p_drop = cfg.model.p_drop
     for step in range(start_step + 1, cfg.train.steps + 1):
         step_start = time.perf_counter()
-        batch = next(batches).to(target_device)
+        if cfg.train.p_drop_end is not None and isinstance(model, Generator):
+            model.p_drop = p_drop_at_step(step, cfg.train.steps, base_p_drop, cfg.train.p_drop_end)
 
         optimizer.zero_grad(set_to_none=True)
-        du_rms: float | None = None
-        aux_val: float | None = None
-        if stage == "regress":
-            assert isinstance(model, RegressBaseline) and batch.ctx_feats is not None
-            with autocast_ctx(target_device):
-                pred = model(batch.ctx_feats, batch.ctx_T_tgt, batch.tgt_T, batch.K_tgt)
-            loss, mse_val, lpips_val = x_prediction_loss_breakdown(
-                pred,
-                batch.tgt_rgb,
-                lpips_fn=active_lpips,
-                lpips_weight=cfg.train.lpips_weight,
-            )
-        else:
-            assert isinstance(model, Generator)
-            feats_curr: torch.Tensor | None = None
-            if stage == "lora":
-                assert active_encoder is not None and batch.ctx_rgb is not None
-                ctx_feats, feats_curr = _encode_lora_batch(
-                    active_encoder,
-                    batch.ctx_rgb,
-                    grad_prev_frame=cfg.train.lora_grad_prev_frame,
-                )
-            else:
-                assert batch.ctx_feats is not None
-                ctx_feats = batch.ctx_feats
+        loss_sum = 0.0
+        mse_sum = 0.0
+        lpips_sum = 0.0
+        du_rms_sum = 0.0
+        du_rms_count = 0
+        aux_sum = 0.0
+        aux_count = 0
 
-            ctx_T_tgt = batch.ctx_T_tgt
-            if cfg.train.ablation_no_time:
-                ctx_feats = torch.stack([ctx_feats[:, 1], ctx_feats[:, 1]], dim=1)
-                ctx_T_tgt = torch.stack([ctx_T_tgt[:, 1], ctx_T_tgt[:, 1]], dim=1)
-
-            prev_noisy: torch.Tensor | None = None
-            prev_T: torch.Tensor | None = None
-            prev_noise: torch.Tensor | None = None
-            prev_mask: torch.Tensor | None = None
-            if model.use_prev:
-                prev_noisy, prev_noise, prev_mask = sample_prev_condition(
-                    batch.prev_rgb,
-                    noise_max=cfg.train.prev_noise_max,
-                    p_drop_prev=cfg.train.p_drop_prev,
-                    generator=noise_gen,
-                )
-                prev_T = batch.prev_T
-            cond = build_condition(
-                ctx_feats,
-                ctx_T_tgt,
-                batch.K_ctx,
-                batch.tgt_T,
-                batch.K_tgt,
-                encoder_res=cfg.encoder.res,
-                drone_res=cfg.sim.drone_res,
-                tgt_patch=cfg.model.patch,
-                prev=prev_noisy,
-                prev_T=prev_T,
-                prev_noise=prev_noise,
-                prev_mask=prev_mask,
-            )
-            if cfg.train.ablation_no_pose:
-                cond = GeneratorCondition(
-                    ctx_feats=cond.ctx_feats,
-                    rays_ctx=torch.zeros_like(cond.rays_ctx),
-                    rays_tgt=torch.zeros_like(cond.rays_tgt),
-                    prev=cond.prev,
-                    rays_prev=torch.zeros_like(cond.rays_prev) if cond.rays_prev is not None else None,
-                    prev_noise=cond.prev_noise,
-                    prev_mask=cond.prev_mask,
-                )
-            if use_meanflow_loss:
-                loss, mse_val, lpips_val, du_rms = meanflow_loss_breakdown(
-                    model,
-                    batch.tgt_rgb,
-                    cond,
-                    variant=cfg.train.meanflow_variant,
-                    flow_ratio=cfg.train.meanflow_flow_ratio,
-                    t_eps=cfg.train.meanflow_t_eps,
-                    emf_alpha=cfg.train.meanflow_emf_alpha,
-                    adaptive_p=cfg.train.meanflow_adaptive_p,
-                    adaptive_c=cfg.train.meanflow_adaptive_c,
-                    lpips_fn=active_lpips,
-                    lpips_weight=cfg.train.lpips_weight,
-                    generator=noise_gen,
-                )
-            else:
-                x_t, t = sample_fm_inputs(batch.tgt_rgb, generator=noise_gen)
-                with autocast_ctx(target_device):
-                    pred = model(
-                        x_t,
-                        t,
-                        cond.ctx_feats,
-                        cond.rays_ctx,
-                        cond.rays_tgt,
-                        prev=cond.prev,
-                        rays_prev=cond.rays_prev,
-                        prev_noise=cond.prev_noise,
-                        prev_mask=cond.prev_mask,
+        for _micro in range(grad_accum):
+            prev_pred_clean: torch.Tensor | None = None
+            prev_gt_clean: torch.Tensor | None = None
+            prev_source_rgb: torch.Tensor | None = None
+            if use_self_forcing:
+                assert window_iter is not None and isinstance(model, Generator)
+                window_batches = [wb.to(target_device) for wb in next(window_iter)]
+                if float(torch.rand(1, generator=noise_gen).item()) < cfg.train.self_forcing_prob:
+                    depth_k = int(torch.randint(1, len(window_batches), (1,), generator=noise_gen).item())
+                    prev_gen = _rollout_self_forcing_prev(
+                        model,
+                        window_batches,
+                        depth_k,
+                        cfg,
+                        sampler_kind=("meanflow" if use_meanflow_loss else "fm"),
+                        noise_gen=noise_gen,
                     )
-                # 损失在 autocast_ctx 外部按 fp32 计算，确保 MSE 与 VGG LPIPS 不被降回 bf16。
+                    batch = window_batches[depth_k]
+                    prev_source_rgb = prev_gen
+                    prev_pred_clean = prev_gen
+                    prev_gt_clean = batch.prev_rgb
+                else:
+                    batch = window_batches[-1]
+                    prev_source_rgb = batch.prev_rgb
+            else:
+                assert batches is not None
+                batch = next(batches).to(target_device)
+
+            du_rms: float | None = None
+            aux_val: float | None = None
+            if stage == "regress":
+                assert isinstance(model, RegressBaseline) and batch.ctx_feats is not None
+                with autocast_ctx(target_device):
+                    pred = model(batch.ctx_feats, batch.ctx_T_tgt, batch.tgt_T, batch.K_tgt)
                 loss, mse_val, lpips_val = x_prediction_loss_breakdown(
                     pred,
                     batch.tgt_rgb,
                     lpips_fn=active_lpips,
                     lpips_weight=cfg.train.lpips_weight,
                 )
-            if aux_predictor is not None:
-                assert active_encoder is not None and feats_curr is not None and batch.ctx_rgb is not None
-                aux_loss = loss_aux_cross_cam(
-                    aux_predictor,
-                    feats_curr,
-                    cond.rays_ctx[:, 1],
-                    batch.ctx_rgb[:, 1],
-                    active_encoder.encode_frozen,
-                    generator=noise_gen,
-                )
-                aux_val = float(aux_loss.detach().item())
-                loss = loss + cfg.train.aux_cross_cam_weight * aux_loss
+            else:
+                assert isinstance(model, Generator)
+                feats_curr: torch.Tensor | None = None
+                if stage == "lora":
+                    assert active_encoder is not None and batch.ctx_rgb is not None
+                    ctx_feats, feats_curr = _encode_lora_batch(
+                        active_encoder,
+                        batch.ctx_rgb,
+                        grad_prev_frame=cfg.train.lora_grad_prev_frame,
+                    )
+                else:
+                    assert batch.ctx_feats is not None
+                    ctx_feats = batch.ctx_feats
 
-        assert torch.isfinite(loss), f"step {step} 出现非有限损失：{loss.item()}"
+                prev_noisy: torch.Tensor | None = None
+                prev_T: torch.Tensor | None = None
+                prev_noise: torch.Tensor | None = None
+                prev_mask: torch.Tensor | None = None
+                if model.use_prev:
+                    prev_input = prev_source_rgb if prev_source_rgb is not None else batch.prev_rgb
+                    prev_noisy, prev_noise, prev_mask = sample_prev_condition(
+                        prev_input,
+                        noise_max=cfg.train.prev_noise_max,
+                        p_drop_prev=cfg.train.p_drop_prev,
+                        generator=noise_gen,
+                    )
+                    prev_T = batch.prev_T
+                cond = _prepare_train_condition(
+                    batch,
+                    cfg,
+                    ctx_feats,
+                    prev_noisy=prev_noisy,
+                    prev_T=prev_T,
+                    prev_noise=prev_noise,
+                    prev_mask=prev_mask,
+                )
+                if use_meanflow_loss:
+                    loss, mse_val, lpips_val, du_rms = meanflow_loss_breakdown(
+                        model,
+                        batch.tgt_rgb,
+                        cond,
+                        variant=cfg.train.meanflow_variant,
+                        flow_ratio=cfg.train.meanflow_flow_ratio,
+                        t_eps=cfg.train.meanflow_t_eps,
+                        emf_alpha=cfg.train.meanflow_emf_alpha,
+                        adaptive_p=cfg.train.meanflow_adaptive_p,
+                        adaptive_c=cfg.train.meanflow_adaptive_c,
+                        lpips_fn=active_lpips,
+                        lpips_weight=cfg.train.lpips_weight,
+                        generator=noise_gen,
+                        prev_pred_clean=prev_pred_clean,
+                        prev_gt_clean=prev_gt_clean,
+                        temporal_diff_weight=cfg.train.temporal_diff_weight,
+                    )
+                else:
+                    x_t, t = sample_fm_inputs(batch.tgt_rgb, generator=noise_gen)
+                    with autocast_ctx(target_device):
+                        pred = model(
+                            x_t,
+                            t,
+                            cond.ctx_feats,
+                            cond.rays_ctx,
+                            cond.rays_tgt,
+                            prev=cond.prev,
+                            rays_prev=cond.rays_prev,
+                            prev_noise=cond.prev_noise,
+                            prev_mask=cond.prev_mask,
+                        )
+                    # 损失在 autocast_ctx 外部按 fp32 计算，确保 MSE 与 VGG LPIPS 不被降回 bf16。
+                    loss, mse_val, lpips_val = x_prediction_loss_breakdown(
+                        pred,
+                        batch.tgt_rgb,
+                        lpips_fn=active_lpips,
+                        lpips_weight=cfg.train.lpips_weight,
+                    )
+                    if (
+                        cfg.train.temporal_diff_weight > 0.0
+                        and prev_pred_clean is not None
+                        and prev_gt_clean is not None
+                    ):
+                        diff_loss = temporal_diff_loss(
+                            pred, batch.tgt_rgb, prev_pred_clean, prev_gt_clean, cond.prev_mask
+                        )
+                        loss = loss + cfg.train.temporal_diff_weight * diff_loss
+                if aux_predictor is not None:
+                    assert active_encoder is not None and feats_curr is not None and batch.ctx_rgb is not None
+                    aux_loss = loss_aux_cross_cam(
+                        aux_predictor,
+                        feats_curr,
+                        cond.rays_ctx[:, -1],
+                        batch.ctx_rgb[:, -1],
+                        active_encoder.encode_frozen,
+                        generator=noise_gen,
+                    )
+                    aux_val = float(aux_loss.detach().item())
+                    loss = loss + cfg.train.aux_cross_cam_weight * aux_loss
+
+            assert torch.isfinite(loss), f"step {step} 出现非有限损失：{loss.item()}"
+            loss_sum += float(loss.detach().item())
+            mse_sum += mse_val
+            lpips_sum += lpips_val
+            if du_rms is not None:
+                du_rms_sum += du_rms
+                du_rms_count += 1
+            if aux_val is not None:
+                aux_sum += aux_val
+                aux_count += 1
+            (loss / grad_accum if grad_accum > 1 else loss).backward()
+
         step_lr = float(optimizer.param_groups[0]["lr"])
         encoder_lr = float(optimizer.param_groups[1]["lr"]) if len(optimizer.param_groups) > 1 else None
-        loss.backward()
         torch.nn.utils.clip_grad_norm_(clip_params, 1.0)
         optimizer.step()
         scheduler.step()
@@ -516,20 +729,27 @@ def run(
 
         step_time = time.perf_counter() - step_start
         if step == 1 or step % cfg.train.log_every == 0 or step == cfg.train.steps:
+            avg_loss = loss_sum / grad_accum
+            avg_mse = mse_sum / grad_accum
+            avg_lpips = lpips_sum / grad_accum
+            avg_du_rms = (du_rms_sum / du_rms_count) if du_rms_count > 0 else None
+            avg_aux = (aux_sum / aux_count) if aux_count > 0 else None
             record: dict[str, int | float | str] = {
                 "step": step,
                 "stage": stage,
-                "loss": float(loss.detach().item()),
-                "mse": mse_val,
-                "lpips": lpips_val,
+                "loss": round(avg_loss, 6),
+                "mse": avg_mse,
+                "lpips": avg_lpips,
                 "lr": step_lr,
                 "step_time_s": round(step_time, 4),
             }
-            if du_rms is not None:
+            if cfg.train.p_drop_end is not None and isinstance(model, Generator):
+                record["p_drop"] = round(model.p_drop, 4)
+            if avg_du_rms is not None:
                 record["variant"] = cfg.train.meanflow_variant
-                record["du_rms"] = round(du_rms, 6)
-            if aux_val is not None:
-                record["aux_loss"] = round(aux_val, 6)
+                record["du_rms"] = round(avg_du_rms, 6)
+            if avg_aux is not None:
+                record["aux_loss"] = round(avg_aux, 6)
             if encoder_lr is not None:
                 record["encoder_lr"] = encoder_lr
             with log_path.open("a", encoding="utf-8") as handle:
@@ -538,11 +758,11 @@ def run(
                 "step %d/%d loss=%.4f mse=%.4f lpips=%.4f%s%s (%.3fs)",
                 step,
                 cfg.train.steps,
-                record["loss"],
-                mse_val,
-                lpips_val,
-                f" du_rms={du_rms:.4f}" if du_rms is not None else "",
-                f" aux={aux_val:.4f}" if aux_val is not None else "",
+                avg_loss,
+                avg_mse,
+                avg_lpips,
+                f" du_rms={avg_du_rms:.4f}" if avg_du_rms is not None else "",
+                f" aux={avg_aux:.4f}" if avg_aux is not None else "",
                 step_time,
             )
 

@@ -17,6 +17,7 @@ BUCKET_SCHEMAS: dict[str, tuple[str, ...]] = {
     "yaw_rate": ("straight(<2deg)", "gentle(2-6deg)", "sharp(>=6deg)"),
     "rig_state": ("normal", "spring_arm_shortened", "occlusion_hidden"),
 }
+VIEW_QUADRANT_BUCKETS: tuple[str, ...] = ("rear(|az|>=135deg)", "side(45-135deg)", "front_oblique(<45deg)")
 
 
 @dataclass(frozen=True)
@@ -27,13 +28,14 @@ class MetricSummary:
 
 @dataclass(frozen=True)
 class SampleBucketMeta:
-    """单条评估样本的几何与诊断属性，用于 SPEC §7.3 四维分桶。"""
+    """单条评估样本的几何与诊断属性，用于 SPEC §7.3 四维分桶（M10 可选扩展视角象限）。"""
 
     distance_m: float
     height_m: float
     step_yaw_deg: float
     spring_arm_shortened: bool
     occlusion_hidden: bool
+    view_azimuth_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -89,12 +91,21 @@ def bucketize(sample_meta: SampleBucketMeta) -> dict[str, str]:
     else:
         rig_label = "normal"
 
-    return {
+    result: dict[str, str] = {
         "distance": dist_label,
         "height": height_label,
         "yaw_rate": yaw_label,
         "rig_state": rig_label,
     }
+    if sample_meta.view_azimuth_deg is not None:
+        abs_az = abs(sample_meta.view_azimuth_deg)
+        if abs_az >= 135.0:
+            result["view_quadrant"] = VIEW_QUADRANT_BUCKETS[0]
+        elif abs_az >= 45.0:
+            result["view_quadrant"] = VIEW_QUADRANT_BUCKETS[1]
+        else:
+            result["view_quadrant"] = VIEW_QUADRANT_BUCKETS[2]
+    return result
 
 
 def aggregate_buckets(
@@ -103,13 +114,16 @@ def aggregate_buckets(
     psnr_vals: Sequence[float],
     ssim_vals: Sequence[float],
 ) -> dict[str, dict[str, BucketStats]]:
-    """按四维分桶聚合逐样本 LPIPS/PSNR/SSIM；零样本桶如实返回 count=0 与空指标。"""
+    """按四维分桶（含 M10 非正后方数据的视角象限第 5 维）聚合逐样本指标；零样本桶返回 count=0。"""
     n = len(sample_metas)
     assert len(lpips_vals) == n and len(psnr_vals) == n and len(ssim_vals) == n
 
+    has_view_quadrant = any(meta.view_azimuth_deg is not None for meta in sample_metas)
     grouped: dict[str, dict[str, tuple[list[float], list[float], list[float]]]] = {
         dim: {label: ([], [], []) for label in labels} for dim, labels in BUCKET_SCHEMAS.items()
     }
+    if has_view_quadrant:
+        grouped["view_quadrant"] = {label: ([], [], []) for label in VIEW_QUADRANT_BUCKETS}
     for meta, lp, ps, ss in zip(sample_metas, lpips_vals, psnr_vals, ssim_vals, strict=True):
         tags = bucketize(meta)
         for dim, label in tags.items():

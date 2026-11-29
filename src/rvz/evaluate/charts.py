@@ -55,18 +55,21 @@ def plot_drift_curves(
         draw.line([(pad_l, y), (pad_l + plot_w, y)], fill=(225, 228, 234), width=1)
         draw.text((12, y - 6), f"{val:.3f}", fill=(80, 84, 92))
 
-    # 绘制坐标轴与横轴刻度。
+    # 绘制坐标轴与横轴刻度；长滚动序列（如 K=30）按步长抽稀标签并始终保留首尾 k1/kK。
     draw.line([(pad_l, pad_t), (pad_l, pad_t + plot_h)], fill=(60, 64, 72), width=2)
     draw.line([(pad_l, pad_t + plot_h), (pad_l + plot_w, pad_t + plot_h)], fill=(60, 64, 72), width=2)
+    tick_stride = 1 if max_steps <= 15 else max(2, math.ceil((max_steps - 1) / 9))
     for step_idx in range(max_steps):
-        x = pad_l if max_steps == 1 else round(pad_l + plot_w * step_idx / (max_steps - 1))
-        draw.line([(x, pad_t + plot_h), (x, pad_t + plot_h + 5)], fill=(60, 64, 72), width=1)
-        draw.text((x - 8, pad_t + plot_h + 10), f"k{step_idx + 1}", fill=(60, 64, 72))
+        if step_idx == 0 or step_idx == max_steps - 1 or step_idx % tick_stride == 0:
+            x = pad_l if max_steps == 1 else round(pad_l + plot_w * step_idx / (max_steps - 1))
+            draw.line([(x, pad_t + plot_h), (x, pad_t + plot_h + 5)], fill=(60, 64, 72), width=1)
+            draw.text((x - 8, pad_t + plot_h + 10), f"k{step_idx + 1}", fill=(60, 64, 72))
     draw.text((pad_l + plot_w // 2 - 48, height - 24), "Rollout Step (K)", fill=(40, 44, 52))
 
     # 右侧独立图例栏，避免遮挡曲线。
     legend_x = pad_l + plot_w + 22
     legend_y = pad_t + 6
+    dot_r = 2 if max_steps > 15 else 4
     for idx, (label, ys) in enumerate(series):
         color = _PALETTE[idx % len(_PALETTE)]
         pts: list[tuple[int, int]] = []
@@ -77,7 +80,7 @@ def plot_drift_curves(
         if len(pts) >= 2:
             draw.line(pts, fill=color, width=3)
         for x, y in pts:
-            draw.ellipse([(x - 4, y - 4), (x + 4, y + 4)], fill=color, outline=(255, 255, 255))
+            draw.ellipse([(x - dot_r, y - dot_r), (x + dot_r, y + dot_r)], fill=color, outline=(255, 255, 255))
         ly = legend_y + idx * 24
         draw.line([(legend_x, ly + 6), (legend_x + 22, ly + 6)], fill=color, width=3)
         draw.text((legend_x + 28, ly), f"{label} ({ys[0]:.4f}->{ys[-1]:.4f})", fill=(30, 34, 40))

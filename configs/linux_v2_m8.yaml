@@ -1,0 +1,28 @@
+# Linux + RTX 5060 Ti 16G v2-M8 高分辨率配置（224 编码 + 256 像素空间 Hourglass DiT，patch=8）
+sim:
+  robot_res: 224
+  drone_res: 256
+  steps: 40
+data:
+  raw_dir: data/v2_m8_256/raw
+  feats_dir: data/v2_m8_256/feats
+  max_cached_episodes: 64
+encoder:
+  res: 224
+  pool_2x2: false
+model:
+  dim: 512
+  depth: 12
+  heads: 8
+  patch: 8
+  hourglass_shallow: 2
+  p_drop: 0.15
+train:
+  batch: 16
+  grad_accum_steps: 2
+  num_workers: 2
+  meanflow_variant: emf
+  meanflow_use_prev: true
+  lr_schedule: cosine
+  warmup_steps: 300
+  p_drop_end: 0.05

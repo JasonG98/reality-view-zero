@@ -318,6 +318,20 @@ def _estimate_x_target_emf(
         return x_target.detach(), eff_du_rms
 
 
+def temporal_diff_loss(
+    x_hat: torch.Tensor,
+    x1: torch.Tensor,
+    prev_pred_clean: torch.Tensor,
+    prev_gt_clean: torch.Tensor,
+    prev_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """对齐预测相对自回归前帧的变化量与真值帧间差分，抑制滚动闪烁（M10）。"""
+    diff_err = ((x_hat.float() - prev_pred_clean.detach().float()) - (x1.float() - prev_gt_clean.float())).abs()
+    if prev_mask is None:
+        return diff_err.mean()
+    return diff_err[prev_mask].mean() if bool(prev_mask.any().item()) else diff_err.sum() * 0.0
+
+
 def meanflow_loss_breakdown(
     gen: Generator,
     x1: torch.Tensor,
@@ -332,6 +346,9 @@ def meanflow_loss_breakdown(
     lpips_fn: LpipsFn | None = None,
     lpips_weight: float = 0.0,
     generator: torch.Generator | None = None,
+    prev_pred_clean: torch.Tensor | None = None,
+    prev_gt_clean: torch.Tensor | None = None,
+    temporal_diff_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float, float, float]:
     """SPEC §6.2 MeanFlow 损失（`pmf`/`emf`），返回 `(总损失, mse, lpips, du_rms)`。"""
     assert x1.ndim == 4 and x1.shape[1] == 3, f"x1 形状应为 (B,3,H,W)，实际 {tuple(x1.shape)}"
@@ -339,6 +356,8 @@ def meanflow_loss_breakdown(
         raise ValueError(f"不支持的 MeanFlow 变体：{variant!r}")
     if lpips_weight < 0.0:
         raise ValueError(f"lpips_weight 必须非负：{lpips_weight}")
+    if temporal_diff_weight < 0.0:
+        raise ValueError(f"temporal_diff_weight 必须非负：{temporal_diff_weight}")
     if not 0.0 < emf_alpha < 1.0:
         raise ValueError(f"emf_alpha 必须在 (0, 1) 内：{emf_alpha}")
     if not 0.0 <= adaptive_p <= 1.0:
@@ -414,8 +433,17 @@ def meanflow_loss_breakdown(
     if lpips_fn is not None and lpips_weight > 0.0:
         perceptual = lpips_fn(x_hat_f, x1_f).mean()
         total = mse + lpips_weight * perceptual
-        return total, float(mse.detach().item()), float(perceptual.detach().item()), du_rms
-    return mse, float(mse.detach().item()), 0.0, du_rms
+        lpips_scalar = float(perceptual.detach().item())
+    else:
+        total = mse
+        lpips_scalar = 0.0
+
+    if temporal_diff_weight > 0.0 and prev_pred_clean is not None and prev_gt_clean is not None:
+        total = total + temporal_diff_weight * temporal_diff_loss(
+            x_hat_f, x1_f, prev_pred_clean, prev_gt_clean, cond.prev_mask
+        )
+
+    return total, float(mse.detach().item()), lpips_scalar, du_rms
 
 
 def loss_meanflow(

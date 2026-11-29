@@ -19,6 +19,7 @@ htmlcov/
 # 数据与运行产物（SPEC §9：一律不提交）
 /data/
 /runs/
+/checkpoints/
 
 # 模型权重（防呆：权重只放 runs/ 或缓存目录，不进版本库）
 *.ckpt

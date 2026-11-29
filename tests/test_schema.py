@@ -22,6 +22,8 @@ def valid_episode() -> dict[str, np.ndarray | str]:
         "drone_rgb": np.zeros((T, M, Hd, Wd, 3), dtype=np.uint8),
         "T_W_Cdrone": drone_poses,
         "K_drone": np.eye(3, dtype=np.float32),
+        "fg_mask": np.zeros((T, M, Hd, Wd), dtype=np.uint8),
+        "dynamic_poses": np.zeros((T, 0, 4, 4), dtype=np.float32),
         "meta_json": json.dumps({"schema_version": SCHEMA_VERSION, "seed": 0}),
     }
 

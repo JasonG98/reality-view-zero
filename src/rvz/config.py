@@ -1,17 +1,23 @@
 """配置系统：frozen dataclass + YAML 加载 + ``a.b.c=value`` 覆盖（ARCH §5.1、§6）。"""
 
 import dataclasses
+import types
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypeVar, get_args, get_type_hints
+from typing import Literal, TypeVar, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
 # YAML 解析结果的递归类型，避免 Any。
 YamlValue = None | bool | int | float | str | list["YamlValue"] | dict[str, "YamlValue"]
-SCHEMA_VERSION = 2
+SCHEMA_VERSION_V2 = 2
+SCHEMA_VERSION_V3 = 3
+SCHEMA_VERSION = SCHEMA_VERSION_V3
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION_V2, SCHEMA_VERSION_V3)
 SceneName = Literal["small_warehouse"]
+DroneMode = Literal["rear", "free_360"]
+PropStyleSet = Literal["in_dist", "ood"]
 MeanFlowVariant = Literal["pmf", "emf"]
 LrScheduleName = Literal["constant", "cosine"]
 LoraBaseStage = Literal["meanflow", "fm_rec"]
@@ -40,6 +46,14 @@ class SimConfig:
     drone_elevation_max_deg: float = -15.0
     max_resamples: int = 100
     scene: SceneName = "small_warehouse"
+    randomize_scene: bool = False  # M9 按 seed 注入随机静态障碍与动态物体
+    num_static_props: int = 0  # M9 静态随机障碍数量
+    num_dynamic_actors: int = 0  # M9 运动学动态物体数量
+    randomize_appearance: bool = False  # M9 光照与材质随机扰动
+    prop_style_set: PropStyleSet = "in_dist"  # M9 区分训练集 in_dist 与测试集 ood 外观/运动分布
+    record_fg_mask: bool = False  # M9 显式开启 MuJoCo 原生分割前景掩码录制
+    drone_mode: DroneMode = "rear"  # M10 机位模式：rear（严格正后方）或 free_360（360° 三象限自由机位）
+    drone_orbit_speed_max_deg_s: float = 25.0  # M10 free_360 模式下无人机最大绕飞角速度（度/秒）
 
     def __post_init__(self) -> None:
         if self.robot_res <= 0 or self.drone_res <= 0 or self.steps <= 0 or self.n_drones <= 0:
@@ -62,6 +76,14 @@ class SimConfig:
             raise ValueError("max_resamples 必须为正整数")
         if self.scene not in get_args(SceneName):
             raise ValueError(f"未知场景：{self.scene}")
+        if self.num_static_props < 0 or self.num_dynamic_actors < 0:
+            raise ValueError("sim.num_static_props 与 sim.num_dynamic_actors 必须非负")
+        if self.prop_style_set not in get_args(PropStyleSet):
+            raise ValueError(f"未知物体外观集合：{self.prop_style_set}")
+        if self.drone_mode not in get_args(DroneMode):
+            raise ValueError(f"未知无人机机位模式：{self.drone_mode}")
+        if self.drone_orbit_speed_max_deg_s < 0.0:
+            raise ValueError("sim.drone_orbit_speed_max_deg_s 必须非负")
 
 
 @dataclass(frozen=True)
@@ -69,10 +91,19 @@ class DataConfig:
     raw_dir: str = "data/raw"
     feats_dir: str = "data/feats"
     max_cached_episodes: int = 512
+    ctx_offsets: list[int] = field(default_factory=lambda: [-1, 0])  # M9 多尺度历史上下文偏移
 
     def __post_init__(self) -> None:
         if self.max_cached_episodes <= 0:
             raise ValueError("data.max_cached_episodes 必须为正整数")
+        if len(self.ctx_offsets) < 2:
+            raise ValueError("data.ctx_offsets 至少包含 2 个时刻偏移")
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in self.ctx_offsets):
+            raise ValueError(f"data.ctx_offsets 必须全为整数：{self.ctx_offsets}")
+        if self.ctx_offsets[-1] != 0 or any(v >= 0 for v in self.ctx_offsets[:-1]):
+            raise ValueError(f"data.ctx_offsets 末项必须为 0 且前项必须严格小于 0：{self.ctx_offsets}")
+        if any(left >= right for left, right in zip(self.ctx_offsets, self.ctx_offsets[1:], strict=False)):
+            raise ValueError(f"data.ctx_offsets 必须严格递增：{self.ctx_offsets}")
 
 
 @dataclass(frozen=True)
@@ -96,6 +127,7 @@ class ModelConfig:
     heads: int = 8
     patch: int = 8
     p_drop: float = 0.15  # 相机丢弃概率（SPEC §5.3 初值）
+    hourglass_shallow: int = 0  # v2-M8 纯像素空间 Hourglass 浅层高分块数（0 表示扁平 DiT）
 
     def __post_init__(self) -> None:
         if self.dim <= 0 or self.depth <= 0 or self.heads <= 0 or self.patch <= 0:
@@ -104,6 +136,8 @@ class ModelConfig:
             raise ValueError("model.dim 必须能被 model.heads 整除")
         if not 0.0 <= self.p_drop < 1.0:
             raise ValueError("model.p_drop 必须在 [0, 1) 内")
+        if self.hourglass_shallow < 0 or 2 * self.hourglass_shallow >= self.depth:
+            raise ValueError("model.hourglass_shallow 须满足 0 <= 2 * hourglass_shallow < depth")
 
 
 @dataclass(frozen=True)
@@ -141,6 +175,12 @@ class TrainConfig:
     aux_cross_cam_heads: int = 4  # M6 跨相机预测头注意力头数
     ablation_no_pose: bool = False  # M7 训练期去位姿消融：将 Plücker 射线置零
     ablation_no_time: bool = False  # M7 训练期去时间消融：用当前步 t 覆盖 t-1 上下文
+    grad_accum_steps: int = 1  # M8 梯度累积微批数（256×256 用 batch=16 × 2 保持等效 32）
+    p_drop_end: float | None = None  # M8 可选相机丢弃率余弦退火末值（SPEC §13.1-3）
+    self_forcing_prob: float = 0.0  # M10 在线自回归滚动替代 teacher-forcing 的比例
+    self_forcing_rollout_len: int = 4  # M10 Self-Forcing 滚动窗口总长度 L >= 2
+    self_forcing_sample_steps: int = 2  # M10 Self-Forcing 在线生成前步预测所用采样步数
+    temporal_diff_weight: float = 0.0  # M10 相邻帧预测差分对齐真值差分的 L1 损失权重
 
     def __post_init__(self) -> None:
         if self.batch <= 0 or self.steps <= 0 or self.log_every <= 0 or self.save_every <= 0:
@@ -193,6 +233,18 @@ class TrainConfig:
             raise ValueError("train.aux_cross_cam_dim 必须能被 train.aux_cross_cam_heads 整除")
         if not isinstance(self.ablation_no_pose, bool) or not isinstance(self.ablation_no_time, bool):
             raise ValueError("train.ablation_no_pose 与 train.ablation_no_time 必须为布尔值")
+        if self.grad_accum_steps <= 0:
+            raise ValueError("train.grad_accum_steps 必须为正整数")
+        if self.p_drop_end is not None and not 0.0 <= self.p_drop_end < 1.0:
+            raise ValueError("train.p_drop_end 必须为 None 或在 [0, 1) 内")
+        if not 0.0 <= self.self_forcing_prob <= 1.0:
+            raise ValueError("train.self_forcing_prob 必须在 [0, 1] 内")
+        if self.self_forcing_rollout_len < 2:
+            raise ValueError("train.self_forcing_rollout_len 必须 >= 2")
+        if self.self_forcing_sample_steps < 1:
+            raise ValueError("train.self_forcing_sample_steps 必须 >= 1")
+        if self.temporal_diff_weight < 0.0:
+            raise ValueError("train.temporal_diff_weight 必须非负")
 
 
 @dataclass(frozen=True)
@@ -227,6 +279,15 @@ class Config:
 T = TypeVar("T")
 
 
+def _is_optional_float(target: object) -> bool:
+    if target is float:
+        return True
+    if get_origin(target) in (types.UnionType, Union):
+        args = set(get_args(target))
+        return args == {float, type(None)}
+    return False
+
+
 def _build(cls: type[T], raw: Mapping[str, YamlValue]) -> T:
     """按 dataclass 字段递归构造，未知字段直接报错。"""
     hints = get_type_hints(cls)
@@ -241,14 +302,16 @@ def _build(cls: type[T], raw: Mapping[str, YamlValue]) -> T:
             if not isinstance(value, Mapping):
                 raise ValueError(f"配置段 {cls.__name__}.{name} 应为映射，实际为 {type(value).__name__}")
             kwargs[name] = _build(target, value)
-        elif target is float:
-            # PyYAML 按 YAML 1.1 解析，会把无小数点的科学计数法（如 3e-4）读成字符串。
-            if isinstance(value, bool) or not isinstance(value, int | float | str):
+        elif _is_optional_float(target):
+            if value is None and target is not float:
+                kwargs[name] = None
+            elif isinstance(value, bool) or not isinstance(value, int | float | str):
                 raise ValueError(f"配置项 {cls.__name__}.{name} 应为浮点数，实际为 {value!r}")
-            try:
-                kwargs[name] = float(value)
-            except ValueError as exc:
-                raise ValueError(f"配置项 {cls.__name__}.{name} 应为浮点数，实际为 {value!r}") from exc
+            else:
+                try:
+                    kwargs[name] = float(value)
+                except ValueError as exc:
+                    raise ValueError(f"配置项 {cls.__name__}.{name} 应为浮点数，实际为 {value!r}") from exc
         else:
             kwargs[name] = value
     return cls(**kwargs)  # type: ignore[arg-type]  # kwargs 已由字段名与 hints 过滤

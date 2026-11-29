@@ -90,6 +90,7 @@ class FrozenEncoder(nn.Module):
         self.std = std
         self.pool_2x2 = pool_2x2
         self.lora_enabled = False
+        self.lora_merged = False
         self.lora_r = 0
         self.lora_alpha = 0
 
@@ -198,8 +199,20 @@ class FrozenEncoder(nn.Module):
         lora_cfg = LoraConfig(r=r, lora_alpha=alpha, target_modules=list(LORA_TARGET_MODULES))
         self.backbone = get_peft_model(self.backbone, lora_cfg)
         self.lora_enabled = True
+        self.lora_merged = False
         self.lora_r = r
         self.lora_alpha = alpha
+
+    def merge_lora(self) -> None:
+        """将 LoRA 适配层权重折叠回冻结主干，消除推理期适配器开销（SPEC §13.2）。"""
+        if not self.lora_enabled:
+            return
+        assert isinstance(self.backbone, PeftModel)
+        self.backbone = self.backbone.merge_and_unload()
+        self.backbone.requires_grad_(False)
+        self.backbone.eval()
+        self.lora_enabled = False
+        self.lora_merged = True
 
     def enable_gradient_checkpointing(self) -> None:
         """为 ViT 主干启用非重入梯度检查点，降低 M6 在线 LoRA 训练激活显存。"""

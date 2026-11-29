@@ -54,12 +54,15 @@ class RegressBaseline(nn.Module):
         heads: int = 4,
         num_layers: int = 2,
         query_grid: int = 8,
+        num_ctx_steps: int = 2,
     ) -> None:
         super().__init__()
         if feat_dim <= 0 or num_patches <= 0 or drone_res <= 0:
             raise ValueError("feat_dim、num_patches、drone_res 必须为正整数")
         if dim <= 0 or heads <= 0 or num_layers <= 0 or query_grid <= 0:
             raise ValueError("dim、heads、num_layers、query_grid 必须为正整数")
+        if num_ctx_steps < 2:
+            raise ValueError(f"num_ctx_steps 必须 >= 2：{num_ctx_steps}")
 
         self.feat_dim = feat_dim
         self.num_patches = num_patches
@@ -68,10 +71,11 @@ class RegressBaseline(nn.Module):
         self.heads = heads
         self.num_layers = num_layers
         self.query_grid = query_grid
+        self.num_ctx_steps = num_ctx_steps
 
         self.ctx_proj = nn.Linear(feat_dim, dim)
         self.ctx_pose_proj = nn.Linear(12, dim)
-        self.time_embed = nn.Parameter(torch.randn(1, 2, 1, 1, dim) * 0.02)
+        self.time_embed = nn.Parameter(torch.randn(1, num_ctx_steps, 1, 1, dim) * 0.02)
         self.cam_embed = nn.Parameter(torch.randn(1, 1, 4, 1, dim) * 0.02)
         self.patch_embed = nn.Parameter(torch.randn(1, 1, 1, num_patches, dim) * 0.02)
 
@@ -105,7 +109,7 @@ class RegressBaseline(nn.Module):
         self.to_rgb = nn.Conv2d(channels, 3, kernel_size=3, padding=1)
 
     def model_meta(self) -> dict[str, int]:
-        return {
+        meta: dict[str, int] = {
             "feat_dim": self.feat_dim,
             "num_patches": self.num_patches,
             "drone_res": self.drone_res,
@@ -114,6 +118,9 @@ class RegressBaseline(nn.Module):
             "num_layers": self.num_layers,
             "query_grid": self.query_grid,
         }
+        if self.num_ctx_steps != 2:
+            meta["num_ctx_steps"] = self.num_ctx_steps
+        return meta
 
     def forward(
         self,
@@ -123,18 +130,24 @@ class RegressBaseline(nn.Module):
         K_tgt: torch.Tensor,
     ) -> torch.Tensor:
         """从上下文特征和位姿回归 `[-1, 1]` 范围的无人机 RGB `(B, 3, Hd, Wd)`。"""
-        assert ctx_feats.ndim == 5 and ctx_feats.shape[1:] == (2, 4, self.num_patches, self.feat_dim), (
-            f"ctx_feats 形状应为 (B,2,4,{self.num_patches},{self.feat_dim})，实际 {tuple(ctx_feats.shape)}"
+        assert ctx_feats.ndim == 5 and ctx_feats.shape[1:] == (
+            self.num_ctx_steps,
+            4,
+            self.num_patches,
+            self.feat_dim,
+        ), (
+            f"ctx_feats 形状应为 (B,{self.num_ctx_steps},4,{self.num_patches},{self.feat_dim})，"
+            f"实际 {tuple(ctx_feats.shape)}"
         )
         batch = ctx_feats.shape[0]
-        assert ctx_T_tgt.shape == (batch, 2, 4, 4, 4), f"ctx_T_tgt 形状异常：{tuple(ctx_T_tgt.shape)}"
+        assert ctx_T_tgt.shape == (batch, self.num_ctx_steps, 4, 4, 4), f"ctx_T_tgt 形状异常：{tuple(ctx_T_tgt.shape)}"
         assert tgt_T.shape == (batch, 4, 4), f"tgt_T 形状异常：{tuple(tgt_T.shape)}"
         assert K_tgt.shape == (batch, 3, 3), f"K_tgt 形状异常：{tuple(K_tgt.shape)}"
 
-        ctx_pose = self.ctx_pose_proj(ctx_T_tgt[:, :, :, :3, :].reshape(batch, 2, 4, 12)).unsqueeze(3)
+        ctx_pose = self.ctx_pose_proj(ctx_T_tgt[:, :, :, :3, :].reshape(batch, self.num_ctx_steps, 4, 12)).unsqueeze(3)
         ctx_tokens = (
             self.ctx_proj(ctx_feats) + ctx_pose + self.time_embed + self.cam_embed + self.patch_embed
-        ).reshape(batch, 2 * 4 * self.num_patches, self.dim)
+        ).reshape(batch, self.num_ctx_steps * 4 * self.num_patches, self.dim)
 
         scale = float(self.drone_res)
         intrinsics_vec = torch.stack(

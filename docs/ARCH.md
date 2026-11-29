@@ -320,9 +320,12 @@ def live_camera_frames(seed: int, cfg: SimConfig, drone_index: int = 0) -> Gener
 
 ```python
 # schema.py（SCHEMA_VERSION 由 config.py 定义并在此重导出，避免 sim 反向依赖 data）
-SCHEMA_VERSION = 2
+SCHEMA_VERSION_V2 = 2
+SCHEMA_VERSION_V3 = 3
+SCHEMA_VERSION = SCHEMA_VERSION_V3
+SUPPORTED_SCHEMA_VERSIONS = (2, 3)
 CAM_ORDER = ("front", "left", "right", "back")  # 从 geometry.py 重导出
-def validate_episode(ep: Mapping[str, np.ndarray | str]) -> None  # 形状、dtype、旋转正交性
+def validate_episode(ep: Mapping[str, np.ndarray | str]) -> None  # 兼容 v2/v3 形状、dtype、旋转正交性与 fg_mask
 
 # viz.py
 def viz_episode(episode_path, out_dir, step=0, drone_index=0) -> dict[str, Path]
@@ -335,16 +338,17 @@ def load_manifest(cache_dir, expected=None, *, cfg=None) -> Manifest       # 不
 # dataset.py
 @dataclass(frozen=True)
 class Sample:
-    ctx_feats: Tensor | None      # (2, 4, N, C)  步 {t-1, t}，缓存模式
-    ctx_rgb: Tensor | None        # (2, 4, 3, H, W)  [0, 1]，在线编码 / copy_nearest_cam 模式
-    ctx_T_tgt: Tensor             # (2, 4, 4, 4)  各上下文相机 → 目标时刻 Base 系 的变换
-    K_ctx: Tensor                 # (4, 3, 3)  4 路独立内参，已同步缩放到 encoder.res（schema v2）
+    ctx_feats: Tensor | None      # (S, 4, N, C)  多尺度上下文（S>=2），缓存模式
+    ctx_rgb: Tensor | None        # (S, 4, 3, H, W)  [0, 1]，在线编码 / copy_nearest_cam 模式
+    ctx_T_tgt: Tensor             # (S, 4, 4, 4)  各上下文相机 → 目标时刻 Base 系 的变换
+    K_ctx: Tensor                 # (4, 3, 3)  4 路独立内参，已同步缩放到 encoder.res（schema v2/v3）
     tgt_T: Tensor                 # (4, 4)  无人机相机 → 目标时刻 Base 系
     K_tgt: Tensor                 # (3, 3)
     tgt_rgb: Tensor               # (3, Hd, Wd)  [-1, 1]
     prev_rgb: Tensor              # (3, Hd, Wd)  [-1, 1]，同一台无人机的 t-1 图像
     prev_T: Tensor                # (4, 4)  同一台无人机 t-1 时刻相机 → 目标时刻 t Base 系（M4）
     meta: dict[str, int]          # seed, t, m
+    fg_mask: Tensor | None = None # (Hd, Wd) uint8，schema v3 前景掩码（0=背景，1=静态，2=动态）
 @dataclass(frozen=True)
 class SampleBatch: ...            # 批维度堆叠容器，含 .to(device) 与形状校验
 def collate_samples(samples) -> SampleBatch
@@ -352,6 +356,9 @@ class EpisodeDataset(torch.utils.data.Dataset):
     def trajectories(self) -> list[tuple[int, int, int]]              # (seed, drone_index, num_steps)
     def find_index(self, seed: int, step: int, drone_index: int) -> int
     def sample_bucket_fields(self, index: int) -> tuple[float, float, float, bool, bool]  # M7 四维分桶原始字段
+    def sample_view_azimuth_deg(self, index: int) -> float            # M10 目标时刻 Base 系相对方位角（度）
+class RolloutWindowDataset(torch.utils.data.Dataset): ...             # M10 连续 L 步滚动窗口（Self-Forcing）
+def collate_rollout_windows(windows) -> list[SampleBatch]
 def make_dataset(cfg, split="train", use_cache: bool = True, ...) -> EpisodeDataset
 ```
 - 位姿换算全部在 `dataset.py` 里用 `geometry` 完成，**模型侧只拿到"已在目标 Base 系下"的变换**。`K_ctx` 在加载时通过 `geometry.scale_K` 缩放到 `encoder.res` 像素坐标系，与特征网格一致。`EpisodeDataset` 按 `DataConfig.max_cached_episodes`（默认 512）延迟缓存 RGB 与 `.npy` mmap 句柄，保证多 worker DataLoader 安全与高吞吐。
@@ -423,6 +430,7 @@ def loss_fm(gen, x1, cond, ...) -> Tensor                             # x 空间
 def sample_meanflow_times(batch, device, *, flow_ratio=0.5, t_eps=0.05, generator=None) -> tuple[Tensor, Tensor]  # 0<=t<=r<=1（M5）
 def meanflow_loss_breakdown(gen, x1, cond, *, variant="pmf", ...) -> tuple[Tensor, float, float, float]  # pmf(JVP)/emf(半群) + 自适应权重（M5）
 def loss_meanflow(gen, x1, cond, *, variant: Literal["pmf", "emf"] = "pmf", ...) -> Tensor  # （M5）
+def temporal_diff_loss(x_hat, x1, prev_pred_clean, prev_gt_clean, prev_mask=None) -> Tensor  # （M10 时序差分）
 def loss_aux_cross_cam(predictor, student_feats_curr, ctx_rgb_curr, rays_ctx_curr, teacher_encode, *, generator=None) -> Tensor  # （M6 余弦距离）
 # loop.py
 def lr_multiplier(step, total_steps, *, schedule="constant", warmup_steps=0, min_lr_ratio=0.1) -> float
@@ -435,12 +443,12 @@ def run(cfg: Config, stage: Literal["regress", "fm", "fm_rec", "meanflow", "lora
 ### 5.6 `evaluate`
 
 ```python
-# buckets.py（M7，按 SPEC §10 拆分）
+# buckets.py（M7，按 SPEC §10 拆分；M10 扩展视角象限）
 @dataclass(frozen=True)
 class MetricSummary: mean, std, median, p95
 @dataclass(frozen=True)
-class SampleBucketMeta: distance_m, height_m, step_yaw_deg, spring_arm_shortened, occlusion_hidden
-def bucketize(sample_meta: SampleBucketMeta) -> dict[str, str]             # 四维分桶标签
+class SampleBucketMeta: distance_m, height_m, step_yaw_deg, spring_arm_shortened, occlusion_hidden, view_azimuth_deg=None
+def bucketize(sample_meta: SampleBucketMeta) -> dict[str, str]             # 4–5 维分桶标签（含可选 view_quadrant）
 def aggregate_buckets(metas, lpips_vals, psnr_vals, ssim_vals) -> dict[str, dict[str, BucketStats]]
 # metrics.py
 AblationMode = Literal["none", "no_pose", "no_time", "drop_1cam", "drop_2cam"]
@@ -449,19 +457,19 @@ class LoadedCheckpoint: stage, model, using_ema, sampler_kind, encoder=None
 def to_unit_range(images: Tensor) -> Tensor
 def lpips_score(a, b, *, metric=None) -> Tensor;  def psnr(a, b) -> Tensor;  def ssim(a, b) -> Tensor
 def baseline_copy_nearest_cam(sample: Sample) -> Tensor
-def load_checkpoint_bundle(checkpoint_path, *, use_ema=True, device=None, encoder=None) -> LoadedCheckpoint
+def load_checkpoint_bundle(checkpoint_path, *, use_ema=True, device=None, encoder=None, merge_lora=False) -> LoadedCheckpoint
 def predict_batch(stage, model, batch, *, steps=50, ablation="none", ...) -> Tensor
-def evaluate_copy_nearest_cam(cfg, *, split="val", compute_buckets=False, ...) -> EvalReport
+def evaluate_copy_nearest_cam(cfg, *, split="val", compute_buckets=False, ...) -> EvalReport   # 含 foreground_metrics
 def evaluate_checkpoint(checkpoint_path, cfg, *, split="val", steps=50, ablation="none", compute_buckets=False, ...) -> EvalReport
 def evaluate_checkpoint_multi_steps(checkpoint_path, cfg, *, steps_list, split="val", ablation="none", compute_buckets=False, ...) -> list[EvalReport]
-# rollout.py（M4/M7，从 metrics.py 独立拆分）
+# rollout.py（M4/M7，从 metrics.py 独立拆分；M10 支持 drift_threshold）
 def temporal_flicker(preds_unit, tgts_unit) -> tuple[float, float]         # 相邻帧差分 L1 误差与幅度比
 def rollout_trajectories_batch(stage, model, dataset, trajectories, *, drop_cams=0, ...) -> list[tuple[Tensor, Tensor]]
-def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, drop_cams=0, ...) -> RolloutReport
-# bench.py（M5/Phase 0）
+def evaluate_rollout(checkpoint_path, cfg, *, split="val", rollout_steps=10, drop_cams=0, drift_threshold=1.3, ...) -> RolloutReport
+# bench.py（M5/Phase 0，M8/M9 支持 merge_lora 合并测速）
 def measure_encoder_latency(encoder, res, device, *, warmup=10, iters=50) -> EncoderLatencyStats
 def measure_latency(gen, cond, steps, device, *, kind="meanflow", warmup=10, iters=50) -> LatencyStats
-def benchmark_latency(cfg, *, checkpoint_path=None, steps_list=None, include_encoder=False, ...) -> BenchReport
+def benchmark_latency(cfg, *, checkpoint_path=None, steps_list=None, include_encoder=False, merge_lora=False, ...) -> BenchReport
 # charts.py（M7，纯 Pillow 零额外依赖）
 def plot_drift_curves(series, out_path, ...) -> Path
 def plot_pareto_steps(points, out_path, ...) -> Path
@@ -542,8 +550,8 @@ def build_report(manifest, out_dir) -> dict[str, Path]                     # rep
 ## 10. 扩展点（含 v2 预案，见 SPEC §13）
 
 - **换仿真器**：写一个适配器，输出符合 `schema v2/v3` 的 npz 即可；下游不改。RoboCasa 需单独环境（要求特定 Python 版本和分支），只通过 npz 交换。
-- **换编码器与升分辨率（v2-M8）**：`EncoderConfig.id`/`res`/`pool_2x2` + 特征缓存 manifest 自动区分；224×256 高分阶段可按需启用 `patch=16` 或 `pool_2x2` 维持显存与帧率预算，LoRA 推理部署前通过 `merge_and_unload()` 消除适配器前向开销。
-- **实时交互预览推理钩子（v2-M8）**：`rvz viewer --checkpoint` 保持 `rvz.sim` 严格不导入 `torch`；由 `sim.record.live_camera_frames` 输出纯 numpy RGB 与实时位姿，在 `viewer.py`/`cli.py` 层接入可选的在线推理回调（调用 `evaluate.metrics.load_checkpoint_bundle` 与 `models.sampler.sample`），实现“小车 4 路 | 真值无人机 | 实时滚动生成”三栏同步预览与交互调机位。
+- **换编码器与升分辨率（v2-M8，已落地）**：`EncoderConfig.id`/`res`/`pool_2x2` + 特征缓存 manifest 自动区分；224×256 高分阶段采用纯像素空间 **Hourglass DiT**（`patch=8`, `hourglass_shallow=2`：前后 2 层 32×32 高分自/交叉注意 + 中间 8 层 2×2 合并 16×16 瓶颈，兼顾斜线锐度与 25+ fps 实时帧率），训练支持 `grad_accum_steps` 与 `p_drop_end` 余弦退火，LoRA 部署前通过 `FrozenEncoder.merge_lora()`（`merge_and_unload()`）消除适配器前向开销。
+- **实时交互预览推理钩子（v2-M8，已落地）**：`rvz viewer --checkpoint` 保持 `rvz.sim` 严格不导入 `torch`；由 `sim.record.InteractiveSimLoop` 输出纯 numpy `LiveFrame`（RGB 与真实 GL 位姿），在 `viewer.py` 的 `LiveInferenceSession`（与 Tk 解耦，支持 `--headless-steps` 压测）中接入在线推理，实现“小车 4 路 | 真值无人机 | 实时滚动生成”三栏同步预览与鼠标/键盘实时调机位。
 - **动态物体与随机化场景的 `schema v3` 兼容策略（v2-M9）**：新增动态障碍/前景掩码字段（如可选 `fg_mask` 或逐帧物体位姿）时将 `SCHEMA_VERSION` 升至 `3`，在 `data/schema.py` 与 `data/dataset.py` 中对 `v2` 与 `v3` 做显式版本分发（`v2` 只读兼容不破坏，`v3` 解锁前景区域指标与多帧历史窗口）。
 - **360° 自由机位与 Self-Forcing 长程训练（v2-M10）**：`Generator` 与 `Sample` 位姿接口已使用通用 4×4 矩阵与 Plücker 射线，天然支持 360° 任意机位，仅需放宽 `sim/rig.py` 采样范围并扩展 `evaluate/buckets.py` 的象限分桶；Self-Forcing 滚动训练可在 `train/loop.py` 中作为 `meanflow` 的可选滚动展开步骤复用同一 `Generator` 与采样器。
 - **输出多帧小片段（可选）**：在 `Sample` 增加 `tgt_rgb_seq`，生成器输出 token 维度扩展；采样器接口不变。

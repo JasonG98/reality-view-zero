@@ -82,6 +82,7 @@ class BenchReport:
     iters: int
     results: list[LatencyStats]
     encoder_stats: EncoderLatencyStats | None = None
+    lora_merged: bool = False
 
 
 def _git_hash() -> str | None:
@@ -92,8 +93,15 @@ def _git_hash() -> str | None:
 def _make_synthetic_bench_condition(gen: Generator, device: torch.device, *, use_prev: bool) -> GeneratorCondition:
     """构造 batch=1 确定性合成几何与特征条件，用于脱离数据盘独立测速。"""
     rng = torch.Generator().manual_seed(0)
-    ctx_feats = torch.randn((1, 2, 4, gen.num_ctx_patches, gen.feat_dim), generator=rng, dtype=torch.float32).to(device)
-    ctx_T_tgt = torch.eye(4, dtype=torch.float32, device=device).view(1, 1, 1, 4, 4).expand(1, 2, 4, 4, 4).clone()
+    ctx_feats = torch.randn(
+        (1, gen.num_ctx_steps, 4, gen.num_ctx_patches, gen.feat_dim), generator=rng, dtype=torch.float32
+    ).to(device)
+    ctx_T_tgt = (
+        torch.eye(4, dtype=torch.float32, device=device)
+        .view(1, 1, 1, 4, 4)
+        .expand(1, gen.num_ctx_steps, 4, 4, 4)
+        .clone()
+    )
     K_cam = torch.from_numpy(intrinsics_from_fovy(90.0, gen.encoder_res, gen.encoder_res)).to(device)
     K_ctx = K_cam.view(1, 1, 3, 3).expand(1, 4, 3, 3).clone()
     tgt_T = torch.eye(4, dtype=torch.float32, device=device).view(1, 4, 4).clone()
@@ -248,6 +256,7 @@ def benchmark_latency(
     iters: int | None = None,
     use_ema: bool = True,
     include_encoder: bool = False,
+    merge_lora: bool = False,
     encoder: PatchEncoder | None = None,
     out_dir: str | Path | None = None,
     device: torch.device | None = None,
@@ -268,6 +277,7 @@ def benchmark_latency(
             use_ema=use_ema,
             device=target_device,
             encoder=encoder if isinstance(encoder, FrozenEncoder) else None,
+            merge_lora=merge_lora,
         )
         stage, loaded_model, using_ema = bundle.stage, bundle.model, bundle.using_ema
         if not isinstance(loaded_model, Generator):
@@ -299,11 +309,14 @@ def benchmark_latency(
             heads=cfg.model.heads,
             p_drop=cfg.model.p_drop,
             use_prev=active_use_prev,
+            hourglass_shallow=cfg.model.hourglass_shallow,
+            num_ctx_steps=len(cfg.data.ctx_offsets),
         ).to(target_device)
         model.eval()
         resolved_kind = "meanflow" if kind == "auto" else kind
 
     encoder_stats: EncoderLatencyStats | None = None
+    lora_merged = isinstance(ckpt_encoder, FrozenEncoder) and ckpt_encoder.lora_merged
     if include_encoder or encoder is not None:
         active_encoder: PatchEncoder = (
             encoder
@@ -312,9 +325,10 @@ def benchmark_latency(
                 ckpt_encoder if ckpt_encoder is not None else FrozenEncoder.from_config(cfg.encoder).to(target_device)
             )
         )
+        lora_merged = isinstance(active_encoder, FrozenEncoder) and active_encoder.lora_merged
         encoder_stats = measure_encoder_latency(
             active_encoder,
-            cfg.sim.robot_res,
+            active_encoder.input_res,
             target_device,
             warmup=n_warmup,
             iters=n_iters,
@@ -374,6 +388,7 @@ def benchmark_latency(
         iters=n_iters,
         results=results,
         encoder_stats=encoder_stats,
+        lora_merged=lora_merged,
     )
     if out_dir is not None:
         out_path = Path(out_dir)

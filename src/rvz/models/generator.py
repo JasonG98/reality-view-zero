@@ -102,8 +102,8 @@ def add_prev_noise(
 class GeneratorCondition:
     """采样与训练复用的预计算几何与特征条件，避免多步采样重复算 Plücker 射线。"""
 
-    ctx_feats: torch.Tensor  # (B, 2, 4, N_ctx, feat_dim)
-    rays_ctx: torch.Tensor  # (B, 2, 4, N_ctx, 6)
+    ctx_feats: torch.Tensor  # (B, S, 4, N_ctx, feat_dim)
+    rays_ctx: torch.Tensor  # (B, S, 4, N_ctx, 6)
     rays_tgt: torch.Tensor  # (B, N_tgt, 6)
     prev: torch.Tensor | None = None  # (B, 3, Hd, Wd) 加噪后的上一步无人机图像
     rays_prev: torch.Tensor | None = None  # (B, N_tgt, 6) 上一步无人机相机在目标时刻 Base 系的 Plücker 射线
@@ -111,12 +111,12 @@ class GeneratorCondition:
     prev_mask: torch.Tensor | None = None  # (B,) bool，True 表示启用 prev，False 表示首步或丢弃
 
     def __post_init__(self) -> None:
-        assert self.ctx_feats.ndim == 5 and self.ctx_feats.shape[1:3] == (2, 4), (
-            f"ctx_feats 形状应为 (B,2,4,N_ctx,C)，实际 {tuple(self.ctx_feats.shape)}"
+        assert self.ctx_feats.ndim == 5 and self.ctx_feats.shape[1] >= 2 and self.ctx_feats.shape[2] == 4, (
+            f"ctx_feats 形状应为 (B,S,4,N_ctx,C) 且 S>=2，实际 {tuple(self.ctx_feats.shape)}"
         )
-        batch, _, _, num_ctx, _ = self.ctx_feats.shape
-        assert self.rays_ctx.shape == (batch, 2, 4, num_ctx, 6), (
-            f"rays_ctx 形状应为 {(batch, 2, 4, num_ctx, 6)}，实际 {tuple(self.rays_ctx.shape)}"
+        batch, num_steps, _, num_ctx, _ = self.ctx_feats.shape
+        assert self.rays_ctx.shape == (batch, num_steps, 4, num_ctx, 6), (
+            f"rays_ctx 形状应为 {(batch, num_steps, 4, num_ctx, 6)}，实际 {tuple(self.rays_ctx.shape)}"
         )
         assert self.rays_tgt.ndim == 3 and self.rays_tgt.shape[0] == batch and self.rays_tgt.shape[2] == 6, (
             f"rays_tgt 形状应为 (B,N_tgt,6)，实际 {tuple(self.rays_tgt.shape)}"
@@ -156,9 +156,9 @@ def build_condition(
     prev_mask: torch.Tensor | None = None,
 ) -> GeneratorCondition:
     """由目标 Base 系位姿与内参构造 `GeneratorCondition`（纯张量，不依赖 data 模块）。"""
-    assert ctx_feats.ndim == 5 and ctx_feats.shape[1:3] == (2, 4)
-    batch, _, _, num_ctx, _ = ctx_feats.shape
-    assert ctx_T_tgt.shape == (batch, 2, 4, 4, 4)
+    assert ctx_feats.ndim == 5 and ctx_feats.shape[1] >= 2 and ctx_feats.shape[2] == 4
+    batch, num_steps, _, num_ctx, _ = ctx_feats.shape
+    assert ctx_T_tgt.shape == (batch, num_steps, 4, 4, 4)
     assert K_ctx.shape == (batch, 4, 3, 3)
     assert tgt_T.shape == (batch, 4, 4)
     assert K_tgt.shape == (batch, 3, 3)
@@ -168,7 +168,7 @@ def build_condition(
         raise ValueError(f"num_ctx_patches={num_ctx} 与 encoder_res={encoder_res} 不构成正方形 patch 网格")
     ctx_patch = encoder_res // grid_ctx
 
-    K_ctx_expanded = K_ctx.unsqueeze(1).expand(batch, 2, 4, 3, 3)
+    K_ctx_expanded = K_ctx.unsqueeze(1).expand(batch, num_steps, 4, 3, 3)
     rays_ctx = plucker_rays(K_ctx_expanded, ctx_T_tgt, encoder_res, encoder_res, ctx_patch)
     rays_tgt = plucker_rays(K_tgt, tgt_T, drone_res, drone_res, tgt_patch)
     rays_prev: torch.Tensor | None = None
@@ -315,6 +315,8 @@ class Generator(nn.Module):
         heads: int = 8,
         p_drop: float = 0.15,
         use_prev: bool = False,
+        hourglass_shallow: int = 0,
+        num_ctx_steps: int = 2,
     ) -> None:
         super().__init__()
         if feat_dim <= 0 or num_ctx_patches <= 0 or encoder_res <= 0 or drone_res <= 0:
@@ -325,6 +327,10 @@ class Generator(nn.Module):
             raise ValueError(f"dim ({dim}) 必须为正整数且同时能被 heads ({heads}) 和 4 整除")
         if not 0.0 <= p_drop < 1.0:
             raise ValueError(f"p_drop 必须在 [0, 1) 内：{p_drop}")
+        if hourglass_shallow < 0 or 2 * hourglass_shallow >= depth:
+            raise ValueError(f"hourglass_shallow ({hourglass_shallow}) 须满足 0 <= 2*s < depth ({depth})")
+        if num_ctx_steps < 2:
+            raise ValueError(f"num_ctx_steps 必须 >= 2：{num_ctx_steps}")
 
         self.feat_dim = feat_dim
         self.num_ctx_patches = num_ctx_patches
@@ -336,8 +342,13 @@ class Generator(nn.Module):
         self.heads = heads
         self.p_drop = p_drop
         self.use_prev = use_prev
+        self.hourglass_shallow = hourglass_shallow
+        self.num_ctx_steps = num_ctx_steps
         self.tgt_grid = drone_res // patch
+        if hourglass_shallow > 0 and self.tgt_grid % 2 != 0:
+            raise ValueError(f"启用 Hourglass 时目标网格边长 ({self.tgt_grid}) 必须为偶数")
         self.num_tgt_patches = self.tgt_grid * self.tgt_grid
+        self.num_prev_tokens = self.num_tgt_patches // 4 if hourglass_shallow > 0 else self.num_tgt_patches
         self.patch_dim = 3 * patch * patch
 
         self.x_embed = nn.Linear(self.patch_dim, dim)
@@ -350,7 +361,7 @@ class Generator(nn.Module):
             nn.Linear(dim, dim),
         )
         self.ctx_proj = nn.Linear(feat_dim, dim)
-        self.ctx_time_embed = nn.Parameter(torch.randn(1, 2, 1, 1, dim) * 0.02)
+        self.ctx_time_embed = nn.Parameter(torch.randn(1, num_ctx_steps, 1, 1, dim) * 0.02)
         self.ctx_cam_embed = nn.Parameter(torch.randn(1, 1, 4, 1, dim) * 0.02)
         self.ctx_norm = nn.LayerNorm(dim, eps=1e-6)
 
@@ -373,6 +384,7 @@ class Generator(nn.Module):
         self.prev_embed: nn.Linear | None = None
         self.prev_type_embed: nn.Parameter | None = None
         self.prev_noise_mlp: nn.Sequential | None = None
+        self.prev_down_proj: nn.Linear | None = None
         self.prev_norm: nn.LayerNorm | None = None
         if use_prev:
             self.prev_embed = nn.Linear(self.patch_dim, dim)
@@ -382,13 +394,26 @@ class Generator(nn.Module):
                 nn.SiLU(),
                 nn.Linear(dim, dim),
             )
+            if hourglass_shallow > 0:
+                self.prev_down_proj = nn.Linear(dim * 4, dim)
             self.prev_norm = nn.LayerNorm(dim, eps=1e-6)
+
+        # 仅在 hourglass_shallow > 0 时注册纯像素空间 2×2 层次化投影（保持旧 state_dict 兼容）。
+        self.hg_down_proj: nn.Linear | None = None
+        self.hg_up_proj: nn.Linear | None = None
+        self.hg_skip_norm: nn.LayerNorm | None = None
+        self.hg_mid_pos_embed: nn.Parameter | None = None
+        if hourglass_shallow > 0:
+            self.hg_down_proj = nn.Linear(dim * 4, dim)
+            self.hg_up_proj = nn.Linear(dim, dim * 4)
+            self.hg_skip_norm = nn.LayerNorm(dim, eps=1e-6)
+            self.hg_mid_pos_embed = nn.Parameter(_build_2d_sincos_pos_embed(self.tgt_grid // 2, dim))
 
         self.blocks = nn.ModuleList([_DiTBlock(dim, heads) for _ in range(depth)])
         self.final_layer = _FinalLayer(dim, self.patch_dim)
 
     def model_meta(self) -> dict[str, int | float | bool]:
-        return {
+        meta: dict[str, int | float | bool] = {
             "feat_dim": self.feat_dim,
             "num_ctx_patches": self.num_ctx_patches,
             "encoder_res": self.encoder_res,
@@ -400,6 +425,11 @@ class Generator(nn.Module):
             "p_drop": self.p_drop,
             "use_prev": self.use_prev,
         }
+        if self.hourglass_shallow > 0:
+            meta["hourglass_shallow"] = self.hourglass_shallow
+        if self.num_ctx_steps != 2:
+            meta["num_ctx_steps"] = self.num_ctx_steps
+        return meta
 
     def sample_camera_mask(
         self,
@@ -407,7 +437,7 @@ class Generator(nn.Module):
         device: torch.device,
         dropout_generator: torch.Generator | None = None,
     ) -> torch.Tensor | None:
-        """按训练态与 `p_drop` 采样相机级保留掩码 `(B, 1, 1, 2*4*N_ctx)`，供 MeanFlow 多次前向共享。"""
+        """按训练态与 `p_drop` 采样相机级保留掩码 `(B, 1, 1, S*4*N_ctx)`，供 MeanFlow 多次前向共享。"""
         if not self.training or self.p_drop <= 0.0:
             return None
         if dropout_generator is not None and dropout_generator.device != device:
@@ -422,8 +452,8 @@ class Generator(nn.Module):
             keep_cam[all_dropped, fallback_idx] = True
         keep_tokens = (
             keep_cam[:, None, :, None]
-            .expand(batch, 2, 4, self.num_ctx_patches)
-            .reshape(batch, 1, 1, 2 * 4 * self.num_ctx_patches)
+            .expand(batch, self.num_ctx_steps, 4, self.num_ctx_patches)
+            .reshape(batch, 1, 1, self.num_ctx_steps * 4 * self.num_ctx_patches)
         )
         return keep_tokens
 
@@ -434,8 +464,8 @@ class Generator(nn.Module):
         ctx_mask: torch.Tensor | None,
         prev_mask: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        n_ctx = 2 * 4 * self.num_ctx_patches
-        n_prev = self.num_tgt_patches
+        n_ctx = self.num_ctx_steps * 4 * self.num_ctx_patches
+        n_prev = self.num_prev_tokens
         prev_all_keep = prev_mask is None or bool(prev_mask.all().item())
         if ctx_mask is None and prev_all_keep:
             return None
@@ -471,11 +501,12 @@ class Generator(nn.Module):
         assert t.shape == (batch,), f"t 形状应为 ({batch},)，实际 {tuple(t.shape)}"
         if r is not None:
             assert r.shape == (batch,), f"r 形状应为 ({batch},)，实际 {tuple(r.shape)}"
-        assert ctx_feats.shape == (batch, 2, 4, self.num_ctx_patches, self.feat_dim), (
-            f"ctx_feats 形状应为 {(batch, 2, 4, self.num_ctx_patches, self.feat_dim)}，实际 {tuple(ctx_feats.shape)}"
+        assert ctx_feats.shape == (batch, self.num_ctx_steps, 4, self.num_ctx_patches, self.feat_dim), (
+            f"ctx_feats 形状应为 {(batch, self.num_ctx_steps, 4, self.num_ctx_patches, self.feat_dim)}，"
+            f"实际 {tuple(ctx_feats.shape)}"
         )
-        assert rays_ctx.shape == (batch, 2, 4, self.num_ctx_patches, 6), (
-            f"rays_ctx 形状应为 {(batch, 2, 4, self.num_ctx_patches, 6)}，实际 {tuple(rays_ctx.shape)}"
+        assert rays_ctx.shape == (batch, self.num_ctx_steps, 4, self.num_ctx_patches, 6), (
+            f"rays_ctx 形状应为 {(batch, self.num_ctx_steps, 4, self.num_ctx_patches, 6)}，实际 {tuple(rays_ctx.shape)}"
         )
         assert rays_tgt.shape == (batch, self.num_tgt_patches, 6), (
             f"rays_tgt 形状应为 {(batch, self.num_tgt_patches, 6)}，实际 {tuple(rays_tgt.shape)}"
@@ -486,7 +517,7 @@ class Generator(nn.Module):
 
         ctx_tokens = (
             self.ctx_proj(ctx_feats) + self.ray_embed(rays_ctx) + self.ctx_time_embed + self.ctx_cam_embed
-        ).reshape(batch, 2 * 4 * self.num_ctx_patches, self.dim)
+        ).reshape(batch, self.num_ctx_steps * 4 * self.num_ctx_patches, self.dim)
         ctx_tokens = self.ctx_norm(ctx_tokens)
 
         # 本仓库采用 t=0 噪声 -> t=1 数据，MeanFlow 区间满足 0 <= t <= r <= 1，步长 dt = r - t ∈ [0, 1]。
@@ -495,7 +526,7 @@ class Generator(nn.Module):
             _sinusoidal_embedding(dt, self.time_freq_dim)
         )
         if cam_mask is not None:
-            expected_mask_shape = (batch, 1, 1, 2 * 4 * self.num_ctx_patches)
+            expected_mask_shape = (batch, 1, 1, self.num_ctx_steps * 4 * self.num_ctx_patches)
             assert cam_mask.shape == expected_mask_shape and cam_mask.dtype == torch.bool, (
                 f"cam_mask 应为 {expected_mask_shape} bool 张量，实际 {tuple(cam_mask.shape)} ({cam_mask.dtype})"
             )
@@ -521,18 +552,54 @@ class Generator(nn.Module):
                 )
             prev_patches = rearrange(prev, "b c (gh p1) (gw p2) -> b (gh gw) (p1 p2 c)", p1=self.patch, p2=self.patch)
             noise_emb = self.prev_noise_mlp(_sinusoidal_embedding(prev_noise, self.time_freq_dim)).unsqueeze(1)
-            prev_tokens = self.prev_norm(
+            raw_prev = (
                 self.prev_embed(prev_patches)
                 + self.tgt_pos_embed
                 + self.ray_embed(rays_prev)
                 + self.prev_type_embed
                 + noise_emb
             )
+            if self.hourglass_shallow > 0:
+                assert self.prev_down_proj is not None
+                half_grid = self.tgt_grid // 2
+                raw_prev = rearrange(
+                    raw_prev, "b (gh s1 gw s2) d -> b (gh gw) (s1 s2 d)", gh=half_grid, gw=half_grid, s1=2, s2=2
+                )
+                raw_prev = self.prev_down_proj(raw_prev)
+            prev_tokens = self.prev_norm(raw_prev)
             ctx_tokens = torch.cat([ctx_tokens, prev_tokens], dim=1)
             ctx_mask = self._combine_context_masks(batch, x_t.device, ctx_mask, prev_mask)
 
-        for block in self.blocks:
-            tokens = block(tokens, ctx_tokens, time_cond, ctx_mask=ctx_mask, use_math_attn=use_math_attn)
+        if self.hourglass_shallow > 0:
+            assert self.hg_down_proj is not None and self.hg_up_proj is not None
+            assert self.hg_skip_norm is not None and self.hg_mid_pos_embed is not None
+            shallow = self.hourglass_shallow
+            mid_end = self.depth - shallow
+            half_grid = self.tgt_grid // 2
+            for block in self.blocks[:shallow]:
+                tokens = block(tokens, ctx_tokens, time_cond, ctx_mask=ctx_mask, use_math_attn=use_math_attn)
+            skip = tokens
+            mid_tokens = rearrange(
+                tokens, "b (gh s1 gw s2) d -> b (gh gw) (s1 s2 d)", gh=half_grid, gw=half_grid, s1=2, s2=2
+            )
+            mid_tokens = self.hg_down_proj(mid_tokens) + self.hg_mid_pos_embed
+            for block in self.blocks[shallow:mid_end]:
+                mid_tokens = block(mid_tokens, ctx_tokens, time_cond, ctx_mask=ctx_mask, use_math_attn=use_math_attn)
+            up_tokens = rearrange(
+                self.hg_up_proj(mid_tokens),
+                "b (gh gw) (s1 s2 d) -> b (gh s1 gw s2) d",
+                gh=half_grid,
+                gw=half_grid,
+                s1=2,
+                s2=2,
+                d=self.dim,
+            )
+            tokens = self.hg_skip_norm(skip + up_tokens)
+            for block in self.blocks[mid_end:]:
+                tokens = block(tokens, ctx_tokens, time_cond, ctx_mask=ctx_mask, use_math_attn=use_math_attn)
+        else:
+            for block in self.blocks:
+                tokens = block(tokens, ctx_tokens, time_cond, ctx_mask=ctx_mask, use_math_attn=use_math_attn)
 
         out_patches = self.final_layer(tokens, time_cond)
         return rearrange(

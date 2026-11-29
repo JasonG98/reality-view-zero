@@ -32,10 +32,11 @@ from rvz.sim.rig import (
     DroneTrajectory,
     drone_trajectories,
     drone_view_error,
+    plan_dynamic_actor_poses,
     read_gl_camera,
     robot_camera_extrinsics,
     robot_poses,
-    set_robot_pose,
+    set_body_pose,
 )
 from rvz.sim.scene import build_scene
 
@@ -49,6 +50,7 @@ _CAMERA_COLLISION_MARGIN_M = 0.05
 _MAX_DISTANCE_STEP_M = 0.12
 _PATH_SEED_OFFSET = 1_000_003
 _DRONE_SEED_OFFSET = 2_000_033
+_ACTOR_SEED_OFFSET = 4_000_037
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,10 @@ class _EpisodeScene:
     model: mujoco.MjModel
     simulation: mujoco.MjData
     robot_world_poses: np.ndarray
+    dynamic_world_poses: np.ndarray
+    static_prop_geom_ids: frozenset[int]
+    dynamic_actor_geom_ids: frozenset[int]
+    fg_lut: np.ndarray
     drone_scene_option: mujoco.MjvOption
 
 
@@ -82,10 +88,39 @@ def _make_episode_scene(seed: int, cfg: SimConfig) -> _EpisodeScene:
     path = plan_path(layout, np.random.default_rng(seed + _PATH_SEED_OFFSET))
     assert path_is_free(layout, path)
     robot_world_poses = robot_poses(path, cfg.steps, cfg.dt, cfg.robot_speed)
+    dynamic_world_poses = plan_dynamic_actor_poses(
+        np.random.default_rng(seed + _ACTOR_SEED_OFFSET), layout, robot_world_poses, cfg
+    )
+    static_prop_geom_ids = frozenset(int(model.geom(name).id) for name in layout.static_prop_geoms)
+    dyn_body_ids = {int(model.body(name).id) for name in layout.dynamic_actors}
+    dynamic_actor_geom_ids = frozenset(gid for gid in range(model.ngeom) if int(model.geom_bodyid[gid]) in dyn_body_ids)
+    fg_lut = np.zeros(model.ngeom, dtype=np.uint8)
+    for gid in static_prop_geom_ids:
+        fg_lut[gid] = 1
+    for gid in dynamic_actor_geom_ids:
+        fg_lut[gid] = 2
+
     drone_scene_option = mujoco.MjvOption()
     mujoco.mjv_defaultOption(drone_scene_option)
     drone_scene_option.geomgroup[_HIDDEN_GEOM_GROUP] = 0
-    return _EpisodeScene(layout, model, mujoco.MjData(model), robot_world_poses, drone_scene_option)
+    return _EpisodeScene(
+        layout,
+        model,
+        mujoco.MjData(model),
+        robot_world_poses,
+        dynamic_world_poses,
+        static_prop_geom_ids,
+        dynamic_actor_geom_ids,
+        fg_lut,
+        drone_scene_option,
+    )
+
+
+def _set_scene_poses(scene: _EpisodeScene, step: int) -> None:
+    set_body_pose(scene.model, scene.simulation, "robot", scene.robot_world_poses[step])
+    for actor_idx, body_name in enumerate(scene.layout.dynamic_actors):
+        set_body_pose(scene.model, scene.simulation, body_name, scene.dynamic_world_poses[step, actor_idx])
+    mujoco.mj_forward(scene.model, scene.simulation)
 
 
 def _git_hash() -> str | None:
@@ -129,11 +164,11 @@ def _occluding_geoms(scene: _EpisodeScene, origin: np.ndarray, targets: np.ndarr
         direction = vector / remaining
         for _ in range(2 * model.ngeom):
             geom_id = np.array([-1], dtype=np.int32)
-            distance = mujoco.mj_ray(model, data, start, direction, visible_groups, robot_body_id, 1, geom_id, None)
+            distance = mujoco.mj_ray(model, data, start, direction, visible_groups, 1, robot_body_id, geom_id, None)
             if distance < 0.0 or distance >= remaining - _RAY_EPSILON_M:
                 break
             occluder = int(geom_id[0])
-            if occluder not in occluders:
+            if occluder not in scene.dynamic_actor_geom_ids and occluder not in occluders:
                 occluders.append(occluder)
             advance = max(distance + _RAY_EPSILON_M, 10.0 * _RAY_EPSILON_M)
             start += direction * advance
@@ -157,8 +192,8 @@ def _fit_drone_trajectory(
     nominal = trajectory.distance.astype(np.float64)
     distances = nominal.copy()
     robot_body_id = scene.model.body("robot").id
-    for step, T_W_B in enumerate(scene.robot_world_poses):
-        set_robot_pose(scene.model, scene.simulation, T_W_B)
+    for step in range(len(scene.robot_world_poses)):
+        _set_scene_poses(scene, step)
         camera = trajectory.camera(step)
         renderer.update_scene(scene.simulation, camera=camera)
         position = read_gl_camera(renderer)[0]
@@ -167,7 +202,7 @@ def _fit_drone_trajectory(
         camera_distance = float(np.linalg.norm(vector))
         geom_id = np.array([-1], dtype=np.int32)
         hit_distance = mujoco.mj_ray(
-            scene.model, scene.simulation, origin, vector / camera_distance, None, robot_body_id, 1, geom_id, None
+            scene.model, scene.simulation, origin, vector / camera_distance, None, 1, robot_body_id, geom_id, None
         )
         if 0.0 < hit_distance < camera_distance:
             distances[step] = min(distances[step], hit_distance - _CAMERA_COLLISION_MARGIN_M)
@@ -181,29 +216,54 @@ def _fit_drone_trajectory(
     return replace(trajectory, distance=distances), shortened_steps
 
 
+def _render_fg_mask(
+    scene: _EpisodeScene,
+    renderer: mujoco.Renderer,
+    camera: mujoco.MjvCamera,
+) -> np.ndarray:
+    """用 MuJoCo 原生分割渲染提取像素级前景掩码（1=随机静态障碍，2=动态物体）。"""
+    if not scene.static_prop_geom_ids and not scene.dynamic_actor_geom_ids:
+        return np.zeros((renderer.height, renderer.width), dtype=np.uint8)
+    renderer.enable_segmentation_rendering()
+    try:
+        renderer.update_scene(scene.simulation, camera=camera, scene_option=scene.drone_scene_option)
+        seg = renderer.render()
+    finally:
+        renderer.disable_segmentation_rendering()
+    geom_type = int(mujoco.mjtObj.mjOBJ_GEOM)
+    is_geom = (seg[..., 1] == geom_type) & (seg[..., 0] >= 0) & (seg[..., 0] < len(scene.fg_lut))
+    safe_ids = np.where(is_geom, seg[..., 0], 0)
+    return np.where(is_geom, scene.fg_lut[safe_ids], 0).astype(np.uint8)
+
+
 def _render_drone_frame(
     scene: _EpisodeScene,
     renderer: mujoco.Renderer,
     camera: mujoco.MjvCamera,
     T_W_B: np.ndarray,
     marker_world_position: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """遮挡物只对本次无人机渲染隐藏，同时返回隐藏几何体数量。"""
+    *,
+    capture_fg_mask: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray | None]:
+    """遮挡物只对本次无人机渲染隐藏，同时返回隐藏几何体数量及可选前景掩码。"""
     renderer.update_scene(scene.simulation, camera=camera)
     position = read_gl_camera(renderer)[0]
     targets = np.asarray([marker_world_position, T_W_B[:3, 3] + [0.0, 0.0, LOOKAT_HEIGHT_OFFSET_M]])
     occluders = _occluding_geoms(scene, position, targets)
     original_groups = {geom_id: int(scene.model.geom_group[geom_id]) for geom_id in occluders}
+    fg_mask: np.ndarray | None = None
     try:
         for geom_id in occluders:
             scene.model.geom_group[geom_id] = _HIDDEN_GEOM_GROUP
         renderer.update_scene(scene.simulation, camera=camera, scene_option=scene.drone_scene_option)
         image = renderer.render()
         T_W_C = gl_cam_to_cv_pose(*read_gl_camera(renderer))
+        if capture_fg_mask:
+            fg_mask = _render_fg_mask(scene, renderer, camera)
     finally:
         for geom_id, group in original_groups.items():
             scene.model.geom_group[geom_id] = group
-    return image, T_W_C, len(occluders)
+    return image, T_W_C, len(occluders), fg_mask
 
 
 def _validate_drone_frame(
@@ -213,11 +273,22 @@ def _validate_drone_frame(
     T_W_B: np.ndarray,
     marker_position: np.ndarray,
     cfg: SimConfig,
+    *,
+    dynamic_poses_t: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float | None]:
     """返回画面、实际位姿和有限的重投影误差，校验失败时误差为 None。"""
     image, T_W_C = frame
     height, width = image.shape[:2]
-    view_error = drone_view_error(scene.layout, T_W_C, K_drone, T_W_B, width, height, cfg)
+    view_error = drone_view_error(
+        scene.layout,
+        T_W_C,
+        K_drone,
+        T_W_B,
+        width,
+        height,
+        cfg,
+        dynamic_poses_t=dynamic_poses_t,
+    )
     if view_error is not None:
         logger.debug("无人机几何校验失败：%s", view_error)
         return image, T_W_C, None
@@ -243,7 +314,7 @@ def _render_drone(
     renderer: mujoco.Renderer,
     K_drone: np.ndarray,
     cfg: SimConfig,
-    drone_buffers: tuple[np.ndarray, np.ndarray] | None,
+    drone_buffers: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None,
 ) -> tuple[DroneTrajectory, _DroneDiagnostics] | None:
     fitted = _fit_drone_trajectory(scene, renderer, trajectory)
     if fitted is None:
@@ -254,26 +325,35 @@ def _render_drone(
     max_error = 0.0
     occlusion_hidden_steps = 0
     total_hidden_geoms = 0
+    capture_fg = drone_buffers is not None and drone_buffers[2] is not None
     for step, T_W_B in enumerate(scene.robot_world_poses):
-        set_robot_pose(scene.model, scene.simulation, T_W_B)
+        _set_scene_poses(scene, step)
         marker_position = marker_world(T_W_B)
-        image, T_W_C, hidden_count = _render_drone_frame(
-            scene, renderer, trajectory.camera(step), T_W_B, marker_position
+        image, T_W_C, hidden_count, fg_mask = _render_drone_frame(
+            scene,
+            renderer,
+            trajectory.camera(step),
+            T_W_B,
+            marker_position,
+            capture_fg_mask=capture_fg,
         )
         if hidden_count > 0:
             occlusion_hidden_steps += 1
             total_hidden_geoms += hidden_count
+        dyn_poses_t = scene.dynamic_world_poses[step] if scene.dynamic_world_poses.shape[1] > 0 else None
         image, T_W_C, reprojection_error = _validate_drone_frame(
-            (image, T_W_C), scene, K_drone, T_W_B, marker_position, cfg
+            (image, T_W_C), scene, K_drone, T_W_B, marker_position, cfg, dynamic_poses_t=dyn_poses_t
         )
         if reprojection_error is None:
             logger.debug("无人机 %d 第 %d 步校验失败", drone_index, step)
             return None
         max_error = max(max_error, reprojection_error)
         if drone_buffers is not None:
-            images, poses = drone_buffers
+            images, poses, fg_buf = drone_buffers
             images[step] = image
             poses[step] = T_W_C
+            if fg_buf is not None and fg_mask is not None:
+                fg_buf[step] = fg_mask
     diagnostics = _DroneDiagnostics(
         max_reprojection_error_px=max_error,
         spring_arm_shortened_steps=shortened_steps,
@@ -291,13 +371,17 @@ def _validated_drone_trajectories(
     K_drone: np.ndarray,
     cfg: SimConfig,
     *,
-    episode_buffers: tuple[np.ndarray, np.ndarray] | None = None,
+    episode_buffers: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None = None,
 ) -> Generator[tuple[DroneTrajectory, int, _DroneDiagnostics], None, None]:
     rng = np.random.default_rng(seed + _DRONE_SEED_OFFSET)
     trajectories = drone_trajectories(rng, scene.layout, scene.robot_world_poses, cfg)
     for drone_index in range(cfg.n_drones):
         drone_buffers = (
-            (episode_buffers[0][:, drone_index], episode_buffers[1][:, drone_index])
+            (
+                episode_buffers[0][:, drone_index],
+                episode_buffers[1][:, drone_index],
+                episode_buffers[2][:, drone_index] if episode_buffers[2] is not None else None,
+            )
             if episode_buffers is not None
             else None
         )
@@ -315,7 +399,7 @@ def _validated_drone_trajectories(
 
 
 def generate_episode(seed: int, cfg: SimConfig) -> dict[str, np.ndarray | str]:
-    """生成一个确定性 episode，返回 SPEC §3.1 的完整字段。"""
+    """生成一个确定性 episode，返回 SPEC §3.1 的完整字段（schema v3）。"""
     scene = _make_episode_scene(seed, cfg)
     K_robot = np.stack(
         [
@@ -329,25 +413,35 @@ def generate_episode(seed: int, cfg: SimConfig) -> dict[str, np.ndarray | str]:
     robot_rgb = np.empty((cfg.steps, 4, cfg.robot_res, cfg.robot_res, 3), dtype=np.uint8)
     drone_rgb = np.empty((cfg.steps, cfg.n_drones, cfg.drone_res, cfg.drone_res, 3), dtype=np.uint8)
     drone_poses = np.empty((cfg.steps, cfg.n_drones, 4, 4), dtype=np.float32)
+    need_fg = cfg.record_fg_mask or cfg.randomize_scene
+    fg_mask = np.zeros((cfg.steps, cfg.n_drones, cfg.drone_res, cfg.drone_res), dtype=np.uint8)
     resamples: list[int] = []
     drone_diagnostics: list[_DroneDiagnostics] = []
     with (
         mujoco.Renderer(scene.model, cfg.robot_res, cfg.robot_res) as robot_renderer,
         mujoco.Renderer(scene.model, cfg.drone_res, cfg.drone_res) as drone_renderer,
     ):
-        set_robot_pose(scene.model, scene.simulation, scene.robot_world_poses[0])
+        _set_scene_poses(scene, 0)
         T_B_Crobot = robot_camera_extrinsics(scene.model, scene.simulation, scene.robot_world_poses[0])
-        for step, T_W_B in enumerate(scene.robot_world_poses):
-            set_robot_pose(scene.model, scene.simulation, T_W_B)
+        for step in range(len(scene.robot_world_poses)):
+            _set_scene_poses(scene, step)
             _render_robot_frame(scene, robot_renderer, robot_rgb[step])
         for _, attempt, diagnostics in _validated_drone_trajectories(
-            seed, scene, drone_renderer, K_drone, cfg, episode_buffers=(drone_rgb, drone_poses)
+            seed,
+            scene,
+            drone_renderer,
+            K_drone,
+            cfg,
+            episode_buffers=(drone_rgb, drone_poses, fg_mask if need_fg else None),
         ):
             resamples.append(attempt)
             drone_diagnostics.append(diagnostics)
 
     max_reprojection_error = max(d.max_reprojection_error_px for d in drone_diagnostics)
     max_step_yaw_deg, total_yaw_change_deg = _yaw_diagnostics_deg(scene.robot_world_poses)
+    fg_pixels = int(np.sum(fg_mask > 0))
+    dyn_pixels = int(np.sum(fg_mask == 2))
+    total_pixels = max(1, int(fg_mask.size))
     meta = {
         "schema_version": SCHEMA_VERSION,
         "seed": seed,
@@ -373,6 +467,14 @@ def generate_episode(seed: int, cfg: SimConfig) -> dict[str, np.ndarray | str]:
             "occlusion_hidden_steps": sum(d.occlusion_hidden_steps for d in drone_diagnostics),
             "total_hidden_geoms": sum(d.total_hidden_geoms for d in drone_diagnostics),
         },
+        "scene_randomization": {
+            "randomize_scene": cfg.randomize_scene,
+            "prop_style_set": cfg.prop_style_set,
+            "num_static_props": len(scene.layout.static_prop_geoms) // 2,
+            "num_dynamic_actors": len(scene.layout.dynamic_actors),
+            "fg_pixel_ratio": round(fg_pixels / float(total_pixels), 6),
+            "dynamic_pixel_ratio": round(dyn_pixels / float(total_pixels), 6),
+        },
     }
     episode: dict[str, np.ndarray | str] = {
         "robot_rgb": robot_rgb,
@@ -382,6 +484,8 @@ def generate_episode(seed: int, cfg: SimConfig) -> dict[str, np.ndarray | str]:
         "drone_rgb": drone_rgb,
         "T_W_Cdrone": drone_poses,
         "K_drone": K_drone,
+        "fg_mask": fg_mask,
+        "dynamic_poses": scene.dynamic_world_poses,
         "meta_json": json.dumps(meta, ensure_ascii=False),
     }
     return episode
@@ -391,31 +495,151 @@ def live_camera_frames(
     seed: int, cfg: SimConfig, drone_index: int = 0
 ) -> Generator[tuple[np.ndarray, np.ndarray], None, None]:
     """在同一仿真时刻渲染小车 (4,H,W,3) 与无人机 (Hd,Wd,3)，循环运行路径。"""
-    if seed < 0:
-        raise ValueError(f"seed 必须为非负整数：{seed}")
-    if not 0 <= drone_index < cfg.n_drones:
-        raise ValueError(f"drone_index 超出范围 [0, {cfg.n_drones})：{drone_index}")
-
-    scene = _make_episode_scene(seed, cfg)
-    K_drone = intrinsics_from_fovy(cfg.fovy_deg, cfg.drone_res, cfg.drone_res)
-    with (
-        mujoco.Renderer(scene.model, cfg.robot_res, cfg.robot_res) as robot_renderer,
-        mujoco.Renderer(scene.model, cfg.drone_res, cfg.drone_res) as drone_renderer,
-    ):
-        # 先检查前序机位，重现录制时的重采样顺序。
-        trajectories = _validated_drone_trajectories(seed, scene, drone_renderer, K_drone, cfg)
-        trajectory, _, _ = next(islice(trajectories, drone_index, None))
-
+    with InteractiveSimLoop(seed, cfg, drone_index=drone_index) as loop:
         while True:
-            for step, T_W_B in enumerate(scene.robot_world_poses):
-                set_robot_pose(scene.model, scene.simulation, T_W_B)
-                robot_rgb = np.empty((len(CAM_ORDER), cfg.robot_res, cfg.robot_res, 3), dtype=np.uint8)
-                _render_robot_frame(scene, robot_renderer, robot_rgb)
-                marker_position = marker_world(T_W_B)
-                drone_rgb, _, _ = _render_drone_frame(
-                    scene, drone_renderer, trajectory.camera(step), T_W_B, marker_position
+            frame = loop.next_frame(advance=True)
+            yield frame.robot_rgb, frame.drone_rgb
+
+
+@dataclass(frozen=True)
+class DronePoseOffset:
+    """实时交互预览下的无人机相机增量偏移（纯数值，不依赖 torch）。"""
+
+    delta_distance: float = 0.0
+    delta_height: float = 0.0
+    delta_elevation_deg: float = 0.0
+    delta_azimuth_deg: float = 0.0
+
+
+@dataclass(frozen=True)
+class LiveFrame:
+    """实时仿真循环单步输出：含五路 RGB 与真实 GL 读出位姿/内参。"""
+
+    step: int
+    robot_rgb: np.ndarray
+    drone_rgb: np.ndarray
+    T_W_B: np.ndarray
+    T_B_Crobot: np.ndarray
+    K_robot: np.ndarray
+    T_W_Cdrone: np.ndarray
+    K_drone: np.ndarray
+    distance_m: float
+    elevation_deg: float
+    azimuth_deg: float
+
+
+class InteractiveSimLoop:
+    """可交互调机位的运动学实时仿真循环（纯 numpy + MuJoCo，兼容 with 语句）。"""
+
+    def __init__(self, seed: int, cfg: SimConfig, drone_index: int = 0) -> None:
+        if seed < 0:
+            raise ValueError(f"seed 必须为非负整数：{seed}")
+        if not 0 <= drone_index < cfg.n_drones:
+            raise ValueError(f"drone_index 超出范围 [0, {cfg.n_drones})：{drone_index}")
+        self.seed = seed
+        self.cfg = cfg
+        self.drone_index = drone_index
+        self._scene = _make_episode_scene(seed, cfg)
+        self._K_robot = np.stack(
+            [
+                intrinsics_from_fovy(
+                    cfg.robot_side_fovy_deg if name in SIDE_CAMERAS else cfg.fovy_deg,
+                    cfg.robot_res,
+                    cfg.robot_res,
                 )
-                yield robot_rgb, drone_rgb
+                for name in CAM_ORDER
+            ]
+        )
+        self._K_drone = intrinsics_from_fovy(cfg.fovy_deg, cfg.drone_res, cfg.drone_res)
+        self._robot_renderer = mujoco.Renderer(self._scene.model, cfg.robot_res, cfg.robot_res)
+        self._drone_renderer = mujoco.Renderer(self._scene.model, cfg.drone_res, cfg.drone_res)
+        try:
+            trajectories = _validated_drone_trajectories(seed, self._scene, self._drone_renderer, self._K_drone, cfg)
+            self._trajectory, _, _ = next(islice(trajectories, drone_index, None))
+            _set_scene_poses(self._scene, 0)
+            self._T_B_Crobot = robot_camera_extrinsics(
+                self._scene.model, self._scene.simulation, self._scene.robot_world_poses[0]
+            )
+        except Exception:
+            self.close()
+            raise
+        self._step_cursor = -1
+
+    def __enter__(self) -> "InteractiveSimLoop":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._robot_renderer.close()
+        self._drone_renderer.close()
+
+    def _safe_camera(self, step: int, offset: DronePoseOffset) -> tuple[mujoco.MjvCamera, float, float, float]:
+        camera = self._trajectory.camera(step)
+        lookat = np.asarray(camera.lookat, dtype=np.float64).copy()
+        lookat[2] = float(np.clip(lookat[2] + offset.delta_height, 0.10, 2.50))
+        camera.lookat[:] = lookat
+        target_dist = float(np.clip(camera.distance + offset.delta_distance, _MIN_CAMERA_DISTANCE_M, 3.5))
+        camera.distance = target_dist
+        camera.elevation = float(np.clip(camera.elevation + offset.delta_elevation_deg, -80.0, -3.0))
+        camera.azimuth = float(camera.azimuth + offset.delta_azimuth_deg)
+
+        # 单步弹簧臂保护：交互拉远时避免相机穿入墙体或货架内部。
+        self._drone_renderer.update_scene(self._scene.simulation, camera=camera)
+        position = read_gl_camera(self._drone_renderer)[0]
+        vector = position - lookat
+        cam_dist = float(np.linalg.norm(vector))
+        if cam_dist > 1e-6:
+            geom_id = np.array([-1], dtype=np.int32)
+            robot_body_id = self._scene.model.body("robot").id
+            hit_dist = mujoco.mj_ray(
+                self._scene.model,
+                self._scene.simulation,
+                lookat,
+                vector / cam_dist,
+                None,
+                1,
+                robot_body_id,
+                geom_id,
+                None,
+            )
+            if 0.0 < hit_dist < cam_dist:
+                camera.distance = max(_MIN_CAMERA_DISTANCE_M, hit_dist - _CAMERA_COLLISION_MARGIN_M)
+        return camera, float(camera.distance), float(camera.elevation), float(camera.azimuth)
+
+    def next_frame(self, offset: DronePoseOffset | None = None, *, advance: bool = True) -> LiveFrame:
+        num_steps = len(self._scene.robot_world_poses)
+        if self._step_cursor < 0:
+            self._step_cursor = 0
+        elif advance:
+            self._step_cursor = (self._step_cursor + 1) % num_steps
+        step = self._step_cursor
+
+        T_W_B = self._scene.robot_world_poses[step]
+        _set_scene_poses(self._scene, step)
+        robot_rgb = np.empty((len(CAM_ORDER), self.cfg.robot_res, self.cfg.robot_res, 3), dtype=np.uint8)
+        _render_robot_frame(self._scene, self._robot_renderer, robot_rgb)
+
+        active_offset = offset if offset is not None else DronePoseOffset()
+        camera, dist_m, elev_deg, azim_deg = self._safe_camera(step, active_offset)
+        marker_position = marker_world(T_W_B)
+        drone_rgb, T_W_Cdrone, _, _ = _render_drone_frame(
+            self._scene, self._drone_renderer, camera, T_W_B, marker_position
+        )
+        return LiveFrame(
+            step=step,
+            robot_rgb=robot_rgb,
+            drone_rgb=drone_rgb,
+            T_W_B=T_W_B.copy(),
+            T_B_Crobot=self._T_B_Crobot.copy(),
+            K_robot=self._K_robot.copy(),
+            T_W_Cdrone=T_W_Cdrone,
+            K_drone=self._K_drone.copy(),
+            distance_m=dist_m,
+            elevation_deg=elev_deg,
+            azimuth_deg=azim_deg,
+        )
 
 
 def _generate_worker(payload: tuple[int, SimConfig, str]) -> str:

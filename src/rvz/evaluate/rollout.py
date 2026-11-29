@@ -177,6 +177,7 @@ def evaluate_rollout(
     lpips_metric: LpipsEvaluator | None = None,
     encoder: FrozenEncoder | None = None,
     drop_cams: int = 0,
+    drift_threshold: float = G4_DRIFT_RATIO_THRESHOLD,
     device: torch.device | None = None,
 ) -> RolloutReport:
     """SPEC §7.4 递归漂移与时序闪烁评估：按 batch 并行滚动推理 K 步，报告曲线、漂移比与闪烁度。"""
@@ -188,6 +189,8 @@ def evaluate_rollout(
         raise ValueError(f"prev_noise_infer 必须在 [0, 1] 内：{noise_infer}")
     if drop_cams not in (0, 1, 2):
         raise ValueError(f"drop_cams 仅支持 0/1/2：{drop_cams}")
+    if drift_threshold <= 0.0:
+        raise ValueError(f"drift_threshold 必须为正数：{drift_threshold}")
 
     target_device = device if device is not None else get_device()
     bundle = load_checkpoint_bundle(checkpoint_path, use_ema=use_ema, device=target_device, encoder=encoder)
@@ -280,8 +283,8 @@ def evaluate_rollout(
         step1_lpips=step1_lpips,
         stepK_lpips=step_k_lpips,
         drift_ratio=drift_ratio,
-        drift_threshold=G4_DRIFT_RATIO_THRESHOLD,
-        drift_passed=drift_ratio <= G4_DRIFT_RATIO_THRESHOLD,
+        drift_threshold=drift_threshold,
+        drift_passed=drift_ratio <= drift_threshold,
         platform=f"{sys.platform}-{platform.machine()}",
         git_hash=git_hash(),
         timestamp=datetime.now(UTC).isoformat(),

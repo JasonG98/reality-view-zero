@@ -23,6 +23,10 @@ uv run rvz cache-feats --config configs/mac_debug.yaml
 uv run rvz train --config configs/mac_debug.yaml --stage regress --run regress_d0
 uv run rvz eval --config configs/mac_debug.yaml --baseline copy_nearest_cam --split val --out runs/eval_copy_nearest
 uv run rvz eval --config configs/mac_debug.yaml --checkpoint runs/regress_d0/ckpt/latest.pt --split val --out runs/eval_regress
+# v2 最新归档模型（224×256 Hourglass DiT、动态场景、360° 自由机位与实时交互预览）
+uv run rvz viewer --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --seed 20000 --drone-index 1 --steps 4
+uv run rvz eval --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --split test --steps 1,4 --buckets
+uv run rvz eval --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --seeds 20000:20025 --rollout 30 --steps 4 --drift-threshold 1.25
 uv run pytest -m "not slow and not gpu"
 uv run ruff check . && uv run ruff format --check .
 ```
@@ -46,4 +50,4 @@ uv run rvz viewer --seed 10008
 uv run rvz gen-data --config configs/viewer.yaml --seeds 0:1 --out data/warehouse_preview
 ```
 
-数据、运行产物一律不进版本库（`data/`、`runs/`）。
+数据、运行产物与归档权重一律不进版本库（`data/`、`runs/`、`checkpoints/`）。

@@ -38,6 +38,8 @@ class Layout:
     robot_radius: float
     occupied: np.ndarray
     min_path_length: float
+    static_prop_geoms: tuple[str, ...] = ()
+    dynamic_actors: tuple[str, ...] = ()
 
 
 def required_path_length(cfg: SimConfig) -> float:

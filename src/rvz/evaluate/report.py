@@ -236,11 +236,16 @@ def sample_rollout_checkpoint(
         gt_imgs.append(_tensor_to_pil(tgt_unit[0]))
         diff_imgs.append(_tensor_to_pil(diff_unit[0]))
 
+    display_indices = (
+        list(range(rollout_steps))
+        if rollout_steps <= 12
+        else sorted({round(i * (rollout_steps - 1) / 9) for i in range(10)})
+    )
     tile = max(128, pred_imgs[0].width, pred_imgs[0].height)
     label_w = 56
     header_h = 40
     col_header_h = 20
-    canvas = Image.new("RGB", (label_w + tile * rollout_steps, header_h + col_header_h + tile * 3), (24, 24, 24))
+    canvas = Image.new("RGB", (label_w + tile * len(display_indices), header_h + col_header_h + tile * 3), (24, 24, 24))
     draw = ImageDraw.Draw(canvas)
 
     step1_lpips = float(per_step_records[0]["lpips"])
@@ -264,8 +269,8 @@ def sample_rollout_checkpoint(
         y = header_h + col_header_h + row_idx * tile + tile // 2 - 6
         draw.text((6, y), row_name, fill="white")
 
-    for col_idx in range(rollout_steps):
-        x = label_w + col_idx * tile
+    for col_pos, col_idx in enumerate(display_indices):
+        x = label_w + col_pos * tile
         rec = per_step_records[col_idx]
         draw.text((x + 4, header_h + 3), f"k{rec['step_idx']} t={rec['t']} L={rec['lpips']:.3f}", fill=(230, 230, 230))
         for row_idx, img_list in enumerate((pred_imgs, gt_imgs, diff_imgs)):
@@ -328,6 +333,7 @@ def _extract_metric_row(label: str, path: str | Path, step_key: str | None) -> d
         "psnr": target["psnr"],
         "ssim": target["ssim"],
         "buckets": target.get("buckets"),
+        "foreground_metrics": target.get("foreground_metrics"),
     }
 
 
@@ -490,8 +496,28 @@ def build_report(
                         )
             md_lines.append("")
 
+    if any(r.get("foreground_metrics") for r in [*main_rows, *ablation_rows]):
+        md_lines.append("## Foreground Metrics (M9/M10)")
+        md_lines.append("")
+        md_lines.append("| Model / Variant | Region | Samples | Pixel Ratio | LPIPS ↓ | PSNR (dB) ↑ |")
+        md_lines.append("|---|---|---:|---:|---:|---:|")
+        for row in [*main_rows, *ablation_rows]:
+            fg_map = row.get("foreground_metrics")
+            if not isinstance(fg_map, dict):
+                continue
+            for region_name, stats in fg_map.items():
+                if not isinstance(stats, dict):
+                    continue
+                md_lines.append(
+                    f"| {row['label']} | {region_name} | {stats['num_samples']} | "
+                    f"{float(stats['pixel_ratio']) * 100:.2f}% | "
+                    f"{float(stats['lpips_mean']):.4f}±{float(stats['lpips_std']):.4f} | "
+                    f"{float(stats['psnr_mean']):.2f}±{float(stats['psnr_std']):.2f} |"
+                )
+        md_lines.append("")
+
     if rollout_rows:
-        md_lines.append("## 10-Step Rollout Drift & Temporal Flicker")
+        md_lines.append("## Rollout Drift & Temporal Flicker")
         md_lines.append("")
         md_lines.append(
             "| Model | Steps | Drop Cams | Step1 | StepK | Drift Ratio | Mean LPIPS | Flicker L1 | Flicker Ratio |"

@@ -33,7 +33,7 @@ from rvz.models.encoder import FrozenEncoder
 from rvz.sim.record import generate_many
 from rvz.train.loop import StageName
 from rvz.train.loop import run as run_train
-from rvz.viewer import run_viewer
+from rvz.viewer import run_viewer, run_viewer_headless
 
 _STATUS_ICON = {"pass": "✅", "fail": "❌", "skip": "⚠️"}
 BaselineName = Literal["copy_nearest_cam"]
@@ -105,18 +105,30 @@ class VizEpisodeCommand:
 
 @dataclass(frozen=True)
 class ViewerCommand:
-    """实时显示左侧小车四路相机和右侧无人机视角。
+    """实时显示左侧小车四路相机、中间无人机真值与可选右侧实时滚动生成。
 
     Args:
         seed: 仓库布局与小车轨迹的非负随机种子。
         config: YAML 配置路径，默认使用 configs/viewer.yaml。
         drone_index: 无人机下标，从 0 开始。
+        checkpoint: 可选模型 checkpoint；传入时开启三栏实时生成与交互调机位。
+        steps: checkpoint 实时生成采样步数（1/2/4 等）。
+        use_ema: 加载 checkpoint 时优先使用 EMA 权重。
+        prev_noise: 滚动推理施加的上一步噪声强度，缺省使用 eval.prev_noise_infer。
+        headless_steps: 无头连续压测步数（供自动化验收，不打开 Tk 窗口）。
+        record_out: 无头压测输出目录（保存关键帧三栏对比 PNG 与报告 JSON）。
         overrides: 覆盖配置项。
     """
 
     seed: int = 0
     config: str = str(Path(__file__).with_name("viewer.yaml").resolve())
     drone_index: int = 0
+    checkpoint: str | None = None
+    steps: int = 4
+    use_ema: bool = True
+    prev_noise: float | None = None
+    headless_steps: int | None = None
+    record_out: str | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
         tyro.conf.arg(name="set", metavar="a.b.c=value"),
@@ -228,6 +240,7 @@ class EvalCommand:
         buckets: 是否按 SPEC §7.3 输出四维分桶指标（距离/高度/角速度/弹簧臂与遮挡）。
         ablation: 评估期条件消融（none / no_pose / no_time / drop_1cam / drop_2cam）。
         drop_cams: 滚动评估时每步确定性屏蔽的小车相机数量（0/1/2）。
+        drift_threshold: 可选滚动漂移比阈值覆盖（默认 1.3；M10 K=30 使用 1.25）。
         max_samples: 可选最大评估样本数（滚动模式下为最大轨迹数）。
         overrides: 覆盖配置项。
     """
@@ -246,6 +259,7 @@ class EvalCommand:
     buckets: bool = False
     ablation: AblationMode = "none"
     drop_cams: int = 0
+    drift_threshold: float | None = None
     max_samples: int | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
@@ -267,6 +281,7 @@ class BenchCommand:
         iters: 正式计时次数，缺省使用 eval.iters（50）。
         use_ema: 加载 checkpoint 时优先使用 EMA 权重。
         include_encoder: 同步测量 4 路小车相机在线编码耗时并报告端到端延迟。
+        merge_lora: 若 checkpoint 为 lora 阶段，推理前合并适配器权重以消除额外耗时。
         out: 报告输出目录，缺省为 runs/bench。
         overrides: 覆盖配置项。
     """
@@ -280,6 +295,7 @@ class BenchCommand:
     iters: int | None = None
     use_ema: bool = True
     include_encoder: bool = False
+    merge_lora: bool = False
     out: str | None = None
     overrides: Annotated[
         tyro.conf.UseAppendAction[list[str]],
@@ -441,7 +457,41 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已生成 {len(seeds)} 个 episode：{Path(out_dir)}")
         return 0
     if isinstance(command, ViewerCommand):
-        run_viewer(command.seed, cfg.sim, drone_index=command.drone_index)
+        if command.headless_steps is not None:
+            if command.checkpoint is None:
+                raise ValueError("--headless-steps 必须与 --checkpoint 联用")
+            logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
+            viewer_report = run_viewer_headless(
+                command.seed,
+                cfg,
+                checkpoint_path=command.checkpoint,
+                drone_index=command.drone_index,
+                sample_steps=command.steps,
+                num_steps=command.headless_steps,
+                use_ema=command.use_ema,
+                prev_noise_infer=command.prev_noise,
+                record_out=command.record_out,
+            )
+            print(
+                f"[viewer headless] steps={viewer_report['num_steps']} | "
+                f"mean={viewer_report['mean_infer_ms']} ms ({viewer_report['fps']} fps) | "
+                f"peak_cuda={viewer_report['peak_cuda_mb']} MiB | "
+                f"rss={viewer_report['rss_early_mb']}->{viewer_report['rss_late_mb']} MiB"
+            )
+            return 0
+        if command.checkpoint is None:
+            run_viewer(command.seed, cfg.sim, drone_index=command.drone_index)
+        else:
+            run_viewer(
+                command.seed,
+                cfg.sim,
+                drone_index=command.drone_index,
+                checkpoint=command.checkpoint,
+                full_cfg=cfg,
+                sample_steps=command.steps,
+                use_ema=command.use_ema,
+                prev_noise_infer=command.prev_noise,
+            )
         return 0
     if isinstance(command, CacheFeatsCommand):
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
@@ -500,6 +550,9 @@ def main(argv: list[str] | None = None) -> int:
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s：%(message)s")
         steps_list = _parse_steps_arg(command.steps) if command.steps is not None else None
         out_dir = Path(command.out) if command.out else Path("runs") / "bench"
+        bench_kwargs: dict[str, object] = {}  # type: ignore[explicit-any]  # 保持默认调用签名兼容既有 CLI 单测
+        if command.merge_lora:
+            bench_kwargs["merge_lora"] = True
         bench_report = benchmark_latency(
             cfg,
             checkpoint_path=command.checkpoint,
@@ -511,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             use_ema=command.use_ema,
             include_encoder=command.include_encoder,
             out_dir=out_dir,
+            **bench_kwargs,  # type: ignore[arg-type]
         )
         _print_bench_report(bench_report, out_dir)
         return 0
@@ -533,6 +587,9 @@ def main(argv: list[str] | None = None) -> int:
             if len(steps_list) != 1:
                 raise ValueError("--rollout 仅支持单一采样步数 --steps N")
             out_dir = Path(command.out) if command.out else Path("runs") / f"rollout_{Path(command.checkpoint).stem}"
+            rollout_kwargs: dict[str, object] = {}  # type: ignore[explicit-any]  # 保持默认调用签名兼容既有 CLI 单测
+            if command.drift_threshold is not None:
+                rollout_kwargs["drift_threshold"] = command.drift_threshold
             rollout_report = evaluate_rollout(
                 command.checkpoint,
                 cfg,
@@ -546,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
                 prev_noise_infer=command.prev_noise,
                 drop_cams=command.drop_cams,
                 max_trajectories=command.max_samples,
+                **rollout_kwargs,  # type: ignore[arg-type]
             )
             _print_rollout_report(rollout_report, out_dir)
             return 0

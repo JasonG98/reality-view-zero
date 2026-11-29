@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -73,6 +74,7 @@ class EvalReport:
     rvz_version: str = ""
     ablation: str = "none"
     buckets: dict[str, dict[str, BucketStats]] | None = None
+    foreground_metrics: dict[str, dict[str, float | int]] | None = None
 
 
 def git_hash() -> str | None:
@@ -156,14 +158,93 @@ def lpips_score(a: torch.Tensor, b: torch.Tensor, *, metric: LpipsEvaluator | No
 def baseline_copy_nearest_cam(sample: Sample) -> torch.Tensor:
     """SPEC §7.2 基线：选当前时刻光轴与无人机夹角最小的小车相机，缩放到无人机分辨率并输出 `[-1, 1]`。"""
     assert sample.ctx_rgb is not None, "copy_nearest_cam 需要 use_cache=False 的 ctx_rgb"
-    ctx_axes = sample.ctx_T_tgt[1, :, :3, 2]
+    ctx_axes = sample.ctx_T_tgt[-1, :, :3, 2]
     tgt_axis = sample.tgt_T[:3, 2]
     nearest_cam = int(torch.argmax(ctx_axes @ tgt_axis).item())
-    selected = sample.ctx_rgb[1, nearest_cam].unsqueeze(0)
+    selected = sample.ctx_rgb[-1, nearest_cam].unsqueeze(0)
     target_hw = (int(sample.tgt_rgb.shape[1]), int(sample.tgt_rgb.shape[2]))
     if selected.shape[-2:] != target_hw:
         selected = F.interpolate(selected, size=target_hw, mode="bilinear", align_corners=False)
     return selected.squeeze(0).mul(2.0).sub(1.0).clamp(-1.0, 1.0)
+
+
+@dataclass
+class _ForegroundAccumulator:
+    """累计单个前景类别的像素占比、掩码 PSNR 与紧致包围盒 LPIPS。"""
+
+    ratios: list[float]
+    psnrs: list[float]
+    lpipses: list[float]
+
+
+def _make_fg_accumulators() -> dict[str, _ForegroundAccumulator]:
+    return {
+        "all_foreground": _ForegroundAccumulator(ratios=[], psnrs=[], lpipses=[]),
+        "dynamic_only": _ForegroundAccumulator(ratios=[], psnrs=[], lpipses=[]),
+    }
+
+
+def _update_fg_accumulators(
+    accumulators: dict[str, _ForegroundAccumulator],
+    pred_unit: torch.Tensor,
+    tgt_unit: torch.Tensor,
+    fg_mask: torch.Tensor,
+    metric: LpipsEvaluator,
+) -> None:
+    """按全前景（>0）与动态物体（==2）掩码累计指标；少于 16 像素时仅统计占比，不计入均值波动。"""
+    batch, _, height, width = pred_unit.shape
+    total_pixels = float(height * width)
+    masks_by_key = {
+        "all_foreground": fg_mask > 0,
+        "dynamic_only": fg_mask == 2,
+    }
+    for key, mask_batch in masks_by_key.items():
+        acc = accumulators[key]
+        for idx in range(batch):
+            mask = mask_batch[idx]
+            pixel_count = int(mask.sum().item())
+            acc.ratios.append(pixel_count / total_pixels)
+            if pixel_count < 16:
+                continue
+            p_pix = pred_unit[idx, :, mask]
+            t_pix = tgt_unit[idx, :, mask]
+            mse = float((p_pix - t_pix).square().mean().clamp(min=PSNR_MSE_FLOOR).item())
+            acc.psnrs.append(-10.0 * math.log10(mse))
+
+            ys, xs = torch.where(mask)
+            y0 = max(0, int(ys.min().item()) - 8)
+            y1 = min(height, int(ys.max().item()) + 9)
+            x0 = max(0, int(xs.min().item()) - 8)
+            x1 = min(width, int(xs.max().item()) + 9)
+            pred_crop = pred_unit[idx : idx + 1, :, y0:y1, x0:x1]
+            tgt_crop = tgt_unit[idx : idx + 1, :, y0:y1, x0:x1]
+            ch, cw = pred_crop.shape[-2:]
+            if ch < 64 or cw < 64:
+                target_size = (max(64, ch), max(64, cw))
+                pred_crop = F.interpolate(pred_crop, size=target_size, mode="bilinear", align_corners=False)
+                tgt_crop = F.interpolate(tgt_crop, size=target_size, mode="bilinear", align_corners=False)
+            acc.lpipses.append(float(lpips_score(pred_crop, tgt_crop, metric=metric).item()))
+
+
+def _finalize_fg_metrics(
+    accumulators: dict[str, _ForegroundAccumulator],
+) -> dict[str, dict[str, float | int]] | None:
+    out: dict[str, dict[str, float | int]] = {}
+    for key, acc in accumulators.items():
+        if not acc.psnrs:
+            continue
+        lpips_sum = summarize_values(acc.lpipses)
+        psnr_sum = summarize_values(acc.psnrs)
+        ratio_mean = sum(acc.ratios) / max(1, len(acc.ratios))
+        out[key] = {
+            "num_samples": len(acc.psnrs),
+            "pixel_ratio": round(ratio_mean, 6),
+            "lpips_mean": lpips_sum.mean,
+            "lpips_std": lpips_sum.std,
+            "psnr_mean": psnr_sum.mean,
+            "psnr_std": psnr_sum.std,
+        }
+    return out if out else None
 
 
 def load_checkpoint_bundle(
@@ -172,6 +253,7 @@ def load_checkpoint_bundle(
     use_ema: bool = True,
     device: torch.device | None = None,
     encoder: FrozenEncoder | None = None,
+    merge_lora: bool = False,
 ) -> LoadedCheckpoint:
     """加载任意阶段 checkpoint（含 M6 lora 编码器与适配器权重）并置为 eval 模式。"""
     ckpt_file = Path(checkpoint_path)
@@ -216,6 +298,8 @@ def load_checkpoint_bundle(
         if not loaded_encoder.lora_enabled:
             loaded_encoder.enable_lora(int(enc_meta["lora_r"]), int(enc_meta["lora_alpha"]))
         loaded_encoder.load_lora_state_dict(lora_weights)
+        if merge_lora:
+            loaded_encoder.merge_lora()
         loaded_encoder = loaded_encoder.to(target_device)
         loaded_encoder.eval()
 
@@ -271,8 +355,8 @@ def _apply_eval_ablation(
         return ctx_feats, ctx_T_tgt
     if ablation == "no_time":
         return (
-            torch.stack([ctx_feats[:, 1], ctx_feats[:, 1]], dim=1),
-            torch.stack([ctx_T_tgt[:, 1], ctx_T_tgt[:, 1]], dim=1),
+            ctx_feats[:, -1:].expand_as(ctx_feats),
+            ctx_T_tgt[:, -1:].expand_as(ctx_T_tgt),
         )
     if ablation in ("drop_1cam", "drop_2cam"):
         # 按样本元信息确定性选择屏蔽相机，确保不同模型在相同样本上屏蔽完全一致的相机。
@@ -349,7 +433,13 @@ def predict_batch(
 
 
 def _collect_bucket_metas(dataset: EpisodeDataset, total: int) -> list[SampleBucketMeta]:
-    return [SampleBucketMeta(*dataset.sample_bucket_fields(idx)) for idx in range(total)]
+    base_fields = [dataset.sample_bucket_fields(idx) for idx in range(total)]
+    azimuths = [dataset.sample_view_azimuth_deg(idx) for idx in range(total)]
+    has_non_rear = any(abs(az) < 135.0 for az in azimuths)
+    return [
+        SampleBucketMeta(*fields, view_azimuth_deg=(az if has_non_rear else None))
+        for fields, az in zip(base_fields, azimuths, strict=True)
+    ]
 
 
 def _write_report(report: EvalReport, out_dir: str | Path | None) -> None:
@@ -385,19 +475,27 @@ def evaluate_copy_nearest_cam(
     ssim_vals: list[float] = []
     preds_buf: list[torch.Tensor] = []
     tgts_buf: list[torch.Tensor] = []
+    fg_buf: list[torch.Tensor] = []
+    fg_acc = _make_fg_accumulators()
 
     for idx in range(total):
         sample = dataset[idx]
         preds_buf.append(baseline_copy_nearest_cam(sample))
         tgts_buf.append(sample.tgt_rgb)
+        if sample.fg_mask is not None:
+            fg_buf.append(sample.fg_mask)
         if len(preds_buf) == batch_size or idx == total - 1:
             pred_unit = to_unit_range(torch.stack(preds_buf, dim=0).to(target_device))
             tgt_unit = to_unit_range(torch.stack(tgts_buf, dim=0).to(target_device))
             lpips_vals.extend(lpips_score(pred_unit, tgt_unit, metric=metric).cpu().tolist())
             psnr_vals.extend(psnr(pred_unit, tgt_unit).cpu().tolist())
             ssim_vals.extend(ssim(pred_unit, tgt_unit).cpu().tolist())
+            if len(fg_buf) == len(preds_buf):
+                fg_tensor = torch.stack(fg_buf, dim=0).to(target_device)
+                _update_fg_accumulators(fg_acc, pred_unit, tgt_unit, fg_tensor, metric)
             preds_buf.clear()
             tgts_buf.clear()
+            fg_buf.clear()
 
     buckets = (
         aggregate_buckets(_collect_bucket_metas(dataset, total), lpips_vals, psnr_vals, ssim_vals)
@@ -416,6 +514,7 @@ def evaluate_copy_nearest_cam(
         timestamp=datetime.now(UTC).isoformat(),
         rvz_version=importlib.metadata.version("reality-view-zero"),
         buckets=buckets,
+        foreground_metrics=_finalize_fg_metrics(fg_acc),
     )
     _write_report(report, out_dir)
     return report
@@ -440,6 +539,9 @@ def _evaluate_loaded_bundle(
     lpips_map: dict[int, list[float]] = {step_count: [] for step_count in steps_list}
     psnr_map: dict[int, list[float]] = {step_count: [] for step_count in steps_list}
     ssim_map: dict[int, list[float]] = {step_count: [] for step_count in steps_list}
+    fg_acc_map: dict[int, dict[str, _ForegroundAccumulator]] = {
+        step_count: _make_fg_accumulators() for step_count in steps_list
+    }
     seen = 0
     with torch.no_grad():
         for batch in loader:
@@ -449,6 +551,7 @@ def _evaluate_loaded_bundle(
             batch = batch.to(device)
             ctx_feats = _resolve_batch_ctx_feats(batch, min(batch.tgt_rgb.shape[0], remaining), bundle.encoder)
             tgt_unit = to_unit_range(batch.tgt_rgb[:remaining])
+            fg_slice = batch.fg_mask[:remaining] if batch.fg_mask is not None else None
             for step_count in steps_list:
                 pred = predict_batch(
                     bundle.stage,
@@ -466,6 +569,8 @@ def _evaluate_loaded_bundle(
                 lpips_map[step_count].extend(lpips_score(pred_unit, tgt_unit, metric=metric).cpu().tolist())
                 psnr_map[step_count].extend(psnr(pred_unit, tgt_unit).cpu().tolist())
                 ssim_map[step_count].extend(ssim(pred_unit, tgt_unit).cpu().tolist())
+                if fg_slice is not None:
+                    _update_fg_accumulators(fg_acc_map[step_count], pred_unit, tgt_unit, fg_slice, metric)
             seen += int(tgt_unit.shape[0])
 
     bucket_metas = _collect_bucket_metas(dataset, seen) if compute_buckets else None
@@ -493,6 +598,7 @@ def _evaluate_loaded_bundle(
                 if bucket_metas is not None
                 else None
             ),
+            foreground_metrics=_finalize_fg_metrics(fg_acc_map[step_count]),
         )
         for step_count in steps_list
     ]

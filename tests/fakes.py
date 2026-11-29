@@ -67,8 +67,9 @@ def write_synthetic_episode(
     num_drones: int = 2,
     robot_res: int = 64,
     drone_res: int = 32,
+    schema_version: int = SCHEMA_VERSION,
 ) -> dict[str, np.ndarray]:
-    """写入符合 schema v2 的确定性合成 episode npz。"""
+    """写入符合指定 schema 版本的确定性合成 episode npz。"""
     rng = np.random.default_rng(seed)
     T_W_B = np.zeros((num_steps, 4, 4), dtype=np.float32)
     for t in range(num_steps):
@@ -104,8 +105,11 @@ def write_synthetic_episode(
         "drone_rgb": drone_rgb,
         "T_W_Cdrone": T_W_Cdrone,
         "K_drone": K_drone,
-        "meta_json": np.array(json.dumps({"schema_version": SCHEMA_VERSION, "seed": seed})),
+        "meta_json": np.array(json.dumps({"schema_version": schema_version, "seed": seed})),
     }
+    if schema_version >= 3:
+        episode["fg_mask"] = np.zeros((num_steps, num_drones, drone_res, drone_res), dtype=np.uint8)
+        episode["dynamic_poses"] = np.zeros((num_steps, 0, 4, 4), dtype=np.float32)
     raw_dir.mkdir(parents=True, exist_ok=True)
     np.savez(raw_dir / f"ep_{seed:06d}.npz", **episode)
     return episode
