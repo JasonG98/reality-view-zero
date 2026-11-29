@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from fakes import DeterministicFakeEncoder, write_synthetic_episode
+from fakes import DeterministicFakeEncoder, fake_lpips, write_synthetic_episode
 from rvz.config import Config, DataConfig, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig, load_config
 from rvz.data.dataset import EpisodeDataset, RolloutWindowDataset, collate_rollout_windows
 from rvz.data.features import cache_features, feature_cache_dir
@@ -22,9 +22,7 @@ from rvz.geometry import relative
 from rvz.sim.record import generate_episode
 from rvz.train.loop import run as run_train
 
-
-def _fake_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return (pred - target).abs().mean(dim=(1, 2, 3))
+_fake_lpips = fake_lpips
 
 
 def test_free360_tri_quadrant_and_reprojection() -> None:

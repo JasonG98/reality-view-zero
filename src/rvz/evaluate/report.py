@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from rvz.config import Config
+from rvz.config import GENERATOR_STAGES, Config
 from rvz.data.dataset import collate_samples, make_dataset
 from rvz.data.schema import CAM_ORDER
 from rvz.device import get_device
@@ -117,9 +117,7 @@ def sample_checkpoint(
     header_h = 36
     comparison = Image.new("RGB", (display_size * 4, display_size + header_h), (24, 24, 24))
     draw = ImageDraw.Draw(comparison)
-    pred_label = (
-        f"2. Pred ({stage}, {steps} steps)" if stage in ("fm", "fm_rec", "meanflow", "lora") else f"2. Pred ({stage})"
-    )
+    pred_label = f"2. Pred ({stage}, {steps} steps)" if stage in GENERATOR_STAGES else f"2. Pred ({stage})"
     panels = (
         (f"1. Context 4 cams (seed={seed}, t={step})", context_img),
         (pred_label, pred_disp),
@@ -156,7 +154,7 @@ def sample_checkpoint(
         "seed": seed,
         "step": step,
         "drone_index": drone_index,
-        "sample_steps": steps if stage in ("fm", "fm_rec", "meanflow", "lora") else None,
+        "sample_steps": steps if stage in GENERATOR_STAGES else None,
         "sample_seed": sample_seed,
         "lpips": round(lpips_val, 6),
         "psnr": round(psnr_val, 6),
@@ -193,7 +191,7 @@ def sample_rollout_checkpoint(
     target_device = device if device is not None else get_device()
     bundle = load_checkpoint_bundle(checkpoint_path, use_ema=use_ema, device=target_device, encoder=encoder)
     stage, model, using_ema = bundle.stage, bundle.model, bundle.using_ema
-    if stage not in ("fm", "fm_rec", "meanflow", "lora") or not isinstance(model, Generator):
+    if stage not in GENERATOR_STAGES or not isinstance(model, Generator):
         raise ValueError(f"滚动采样仅支持 fm/fm_rec/meanflow/lora checkpoint，收到 stage={stage!r}")
 
     dataset = make_dataset(cfg, split=None, use_cache=bundle.encoder is None, seeds=[seed])

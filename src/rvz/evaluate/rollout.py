@@ -11,12 +11,11 @@ from pathlib import Path
 
 import torch
 
-from rvz.config import Config
+from rvz.config import GENERATOR_STAGES, Config
 from rvz.data.dataset import EpisodeDataset, SplitName, collate_samples, make_dataset
 from rvz.device import get_device
 from rvz.evaluate.buckets import MetricSummary, summarize_values
 from rvz.evaluate.metrics import (
-    _GENERATOR_STAGES,
     G4_DRIFT_RATIO_THRESHOLD,
     AblationMode,
     LpipsEvaluator,
@@ -195,7 +194,7 @@ def evaluate_rollout(
     target_device = device if device is not None else get_device()
     bundle = load_checkpoint_bundle(checkpoint_path, use_ema=use_ema, device=target_device, encoder=encoder)
     stage, model, using_ema = bundle.stage, bundle.model, bundle.using_ema
-    if stage not in _GENERATOR_STAGES or not isinstance(model, Generator):
+    if stage not in GENERATOR_STAGES or not isinstance(model, Generator):
         raise ValueError(f"滚动漂移评估仅支持 fm/fm_rec/meanflow/lora checkpoint，收到 stage={stage!r}")
 
     dataset = make_dataset(cfg, split=split, use_cache=bundle.encoder is None, seeds=seeds)

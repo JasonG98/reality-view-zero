@@ -41,8 +41,13 @@ reality-view-zero/
 │       ├── device.py            # 设备/精度/随机种子/同步
 │       ├── geometry.py          # 位姿、相机约定转换、重投影（纯 numpy）
 │       ├── doctor.py            # M0 可行性检查
-│       ├── viewer.py            # Tk 桌面窗口，同步显示五路相机
-│       ├── viewer.yaml          # 指向 configs/viewer.yaml 的链接，随包分发
+│       ├── viewer/              # 实时交互预览子包（Tk 桌面端 / Web 端 / 无头压测）
+│       │   ├── __init__.py      # 仅重导出 session（tk/web 后端由 CLI 按需导入）
+│       │   ├── session.py       # LiveInferenceSession、对比快照与无头压测
+│       │   ├── tk.py            # Tk 桌面预览窗口
+│       │   ├── web.py           # FastAPI + WebSocket 浏览器端预览后端
+│       │   ├── static/          # Web 端零构建前端静态文件（index.html/style.css/app.js）
+│       │   └── viewer.yaml      # 指向 configs/viewer.yaml 的软链接，随包分发
 │       ├── sim/                 # 不得导入 torch
 │       │   ├── __init__.py
 │       │   ├── layout.py        # 仓库包围盒布局、空闲栅格、平滑 A*
@@ -314,7 +319,7 @@ def live_camera_frames(seed: int, cfg: SimConfig, drone_index: int = 0) -> Gener
 - `rig` 生成严格正后方的近低机位轨迹。`record` 先用射线计算机位前方的安全距离，通过双向限幅平滑缩短弹簧臂，再从单目实际使用的双目平均 GL 相机读取位姿。遮挡物通过 `mj_ray` 找出，仅在当前无人机画面用 geom group 隐藏，随后立即恢复模型分组。录制与预览逐帧校验几何、灯标质心和重投影误差有限性，任一步失败时整段重采样。
 - 无人机相机位置检查（不在几何体内、小车在视野内）使用 `Layout` 里的几何体 AABB，不依赖物理引擎碰撞。
 - 重采样有最大次数，超出抛异常；实际次数、发光标记重投影误差以及轻量诊断统计 `diagnostics`（`max_step_yaw_deg`、`total_yaw_change_deg`、弹簧臂缩短步数与最小跟随距离、遮挡物隐藏步数与总隐藏几何体数）记录在 `meta_json` 中，不改 npz 数组字段，不升 `SCHEMA_VERSION`。`plan_path` 在起点段同时检查正后方间隙，避免低机位跟拍首步贴墙出视野。
-- `viewer.py` 从 `live_camera_frames` 逐步读取同一时刻的小车 RGB `(4,H,W,3)` 和无人机 RGB `(Hd,Wd,3)`。预览沿用录制的候选批次与重采样顺序，依次预检到指定机位。`viewer` 默认加载 `configs/viewer.yaml`。窗口按屏幕尺寸布局并缩放画面，按 `sim.dt` 请求下一组，退出时关闭生成器和离屏渲染器。
+- `viewer/session.py` 的 `LiveInferenceSession` 逐步消费 `InteractiveSimLoop` 给出的同一时刻小车 RGB `(4,H,W,3)` 与无人机 RGB `(Hd,Wd,3)`，维护滚动历史并做在线推理。`tk.py` 与 `web.py` 分别驱动桌面窗口与浏览器端，二者共用 session，并按 `sim.dt` 请求下一组、退出时关闭生成器和离屏渲染器。`viewer` 默认加载 `configs/viewer.yaml`。
 
 ### 5.3 `data`
 

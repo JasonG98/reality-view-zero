@@ -22,6 +22,9 @@ dependencies = [
   "tyro>=1.0.17",
   "httpx[socks]>=0.28.1",
   "socksio>=1.0.0",
+  "fastapi>=0.165.0",
+  "uvicorn>=0.55.0",
+  "websockets>=17.4",
 ]
 
 [project.scripts]

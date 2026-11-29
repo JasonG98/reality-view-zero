@@ -1,5 +1,9 @@
-"""CLI 参数解析与子命令调度的契约测试。"""
+"""CLI 参数解析、中文帮助排版、延迟导入与子命令调度的契约测试。"""
 
+import re
+import subprocess
+import sys
+import unicodedata
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,6 +16,51 @@ from rvz.evaluate.buckets import MetricSummary
 from rvz.evaluate.metrics import EvalReport
 from rvz.evaluate.rollout import RolloutReport, RolloutStepMetrics
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _cell_width(text: str) -> int:
+    return sum(
+        0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        for char in _ANSI_RE.sub("", text)
+    )
+
+
+def test_cli_import_and_help_do_not_load_heavy_deps() -> None:
+    """导入 rvz.cli 与渲染帮助页不得提前引入 torch 或 mujoco。"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, rvz.cli\n"
+                "try:\n"
+                "    rvz.cli.parse_command(['--help'])\n"
+                "except SystemExit as exc:\n"
+                "    assert exc.code == 0\n"
+                "assert 'torch' not in sys.modules and 'mujoco' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rvz.cli --help 引入了重型依赖或执行失败：{proc.stderr}"
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["eval", "--help"], ["viewer", "--help"]])
+def test_cli_unicode_help_box_alignment(capsys: pytest.CaptureFixture[str], argv: list[str]) -> None:
+    """中文帮助页面板各行按终端显示列宽严格对齐，无宽字符越界。"""
+    with pytest.raises(SystemExit) as exc_info:
+        cli.parse_command(argv)
+    assert exc_info.value.code == 0
+    output = capsys.readouterr().out
+    plain_lines = [_ANSI_RE.sub("", line) for line in output.splitlines()]
+    panel_lines = [line for line in plain_lines if line.startswith(("╭", "│", "╰", " "))]
+    assert panel_lines
+    widths = {_cell_width(line) for line in panel_lines}
+    assert len(widths) == 1, f"帮助页面板列宽不一致：{widths}\n{output}"
+
 
 @pytest.mark.parametrize(("passed", "expected_exit_code"), [(True, 0), (False, 1)])
 def test_doctor_arguments_and_exit_code(monkeypatch: pytest.MonkeyPatch, passed: bool, expected_exit_code: int) -> None:
@@ -19,7 +68,7 @@ def test_doctor_arguments_and_exit_code(monkeypatch: pytest.MonkeyPatch, passed:
     load_config = Mock(return_value=config)
     run_doctor = Mock(return_value={"checks": [], "passed": passed, "platform": "test"})
     monkeypatch.setattr(cli, "load_config", load_config)
-    monkeypatch.setattr(cli, "run_doctor", run_doctor)
+    monkeypatch.setattr("rvz.doctor.run_doctor", run_doctor)
 
     exit_code = cli.main(
         [
@@ -44,7 +93,7 @@ def test_gen_data_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> Non
     load_config = Mock(return_value=config)
     generate_many = Mock()
     monkeypatch.setattr(cli, "load_config", load_config)
-    monkeypatch.setattr(cli, "generate_many", generate_many)
+    monkeypatch.setattr("rvz.sim.record.generate_many", generate_many)
 
     exit_code = cli.main(
         [
@@ -69,7 +118,7 @@ def test_gen_data_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_gen_data_rejects_invalid_seed_range(monkeypatch: pytest.MonkeyPatch, seeds: str) -> None:
     monkeypatch.setattr(cli, "load_config", Mock(return_value=Config()))
     generate_many = Mock()
-    monkeypatch.setattr(cli, "generate_many", generate_many)
+    monkeypatch.setattr("rvz.sim.record.generate_many", generate_many)
     with pytest.raises(ValueError, match="seeds"):
         cli.main(["gen-data", "--seeds", seeds])
     generate_many.assert_not_called()
@@ -80,7 +129,7 @@ def test_viz_episode_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
     load_config = Mock(return_value=config)
     viz_episode = Mock(return_value={"overview": "runs/viz/overview.png"})
     monkeypatch.setattr(cli, "load_config", load_config)
-    monkeypatch.setattr(cli, "viz_episode", viz_episode)
+    monkeypatch.setattr("rvz.data.viz.viz_episode", viz_episode)
 
     exit_code = cli.main(
         [
@@ -106,7 +155,7 @@ def test_viewer_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     load_config = Mock(return_value=config)
     run_viewer = Mock()
     monkeypatch.setattr(cli, "load_config", load_config)
-    monkeypatch.setattr(cli, "run_viewer", run_viewer)
+    monkeypatch.setattr("rvz.viewer.tk.run_viewer", run_viewer)
 
     exit_code = cli.main(
         ["viewer", "--config", "configs/mac_debug.yaml", "--seed", "6", "--drone-index", "1", "--set", "sim.dt=0.05"]
@@ -114,7 +163,7 @@ def test_viewer_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert exit_code == 0
     load_config.assert_called_once_with("configs/mac_debug.yaml", ["sim.dt=0.05"])
-    run_viewer.assert_called_once_with(6, config.sim, drone_index=1)
+    run_viewer.assert_called_once_with(6, config, drone_index=1)
 
 
 @pytest.mark.parametrize(("overrides", "drone_res"), [([], 768), (["--set", "sim.drone_res=640"], 640)])
@@ -126,14 +175,14 @@ def test_viewer_uses_high_resolution_warehouse_by_default(
     run_viewer = Mock()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "load_config", load_config)
-    monkeypatch.setattr(cli, "run_viewer", run_viewer)
+    monkeypatch.setattr("rvz.viewer.tk.run_viewer", run_viewer)
 
     assert cli.main(["viewer", *overrides]) == 0
 
     load_config.assert_called_once_with(str(config_path), overrides[1:])
     config = run_viewer.call_args.args[1]
-    assert config.scene == "small_warehouse"
-    assert (config.robot_res, config.drone_res) == (512, drone_res)
+    assert config.sim.scene == "small_warehouse"
+    assert (config.sim.robot_res, config.sim.drone_res) == (512, drone_res)
 
 
 def test_cache_feats_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,9 +190,9 @@ def test_cache_feats_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
     encoder = Mock()
     monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
     from_config = Mock(return_value=encoder)
-    monkeypatch.setattr(cli.FrozenEncoder, "from_config", from_config)
+    monkeypatch.setattr("rvz.models.encoder.FrozenEncoder.from_config", from_config)
     cache_mock = Mock(return_value={"total": 2, "cached": 2, "skipped": 0})
-    monkeypatch.setattr(cli, "cache_features", cache_mock)
+    monkeypatch.setattr("rvz.data.features.cache_features", cache_mock)
 
     exit_code = cli.main(["cache-feats", "--seeds", "0:2", "--batch-size", "8", "--out", "data/feats/custom"])
 
@@ -163,7 +212,7 @@ def test_train_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     config = Config()
     monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
     run_train_mock = Mock(return_value=Path("runs/reg_d0/ckpt/latest.pt"))
-    monkeypatch.setattr(cli, "run_train", run_train_mock)
+    monkeypatch.setattr("rvz.train.loop.run", run_train_mock)
 
     exit_code = cli.main(["train", "--stage", "regress", "--run", "reg_d0", "--resume", "--overfit-episode", "7"])
 
@@ -206,8 +255,8 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     eval_nearest = Mock(return_value=dummy)
     eval_ckpt = Mock(return_value=dummy)
-    monkeypatch.setattr(cli, "evaluate_copy_nearest_cam", eval_nearest)
-    monkeypatch.setattr(cli, "evaluate_checkpoint", eval_ckpt)
+    monkeypatch.setattr("rvz.evaluate.metrics.evaluate_copy_nearest_cam", eval_nearest)
+    monkeypatch.setattr("rvz.evaluate.metrics.evaluate_checkpoint", eval_ckpt)
 
     assert cli.main(["eval", "--baseline", "copy_nearest_cam", "--out", "runs/out_n"]) == 0
     eval_nearest.assert_called_once_with(
@@ -251,7 +300,7 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     eval_multi = Mock(return_value=[dummy, dummy])
-    monkeypatch.setattr(cli, "evaluate_checkpoint_multi_steps", eval_multi)
+    monkeypatch.setattr("rvz.evaluate.metrics.evaluate_checkpoint_multi_steps", eval_multi)
     assert cli.main(["eval", "--checkpoint", "runs/r/ckpt/latest.pt", "--steps", "1,2,4,50", "--out", "runs/m"]) == 0
     eval_multi.assert_called_once_with(
         "runs/r/ckpt/latest.pt",
@@ -296,7 +345,7 @@ def test_eval_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         use_ema=True,
     )
     eval_rollout_mock = Mock(return_value=rollout_dummy)
-    monkeypatch.setattr(cli, "evaluate_rollout", eval_rollout_mock)
+    monkeypatch.setattr("rvz.evaluate.rollout.evaluate_rollout", eval_rollout_mock)
     assert (
         cli.main(
             [
@@ -335,7 +384,7 @@ def test_sample_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     config = Config()
     monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
     sample_mock = Mock(return_value={"comparison": Path("runs/samples/out/comparison.png")})
-    monkeypatch.setattr(cli, "sample_checkpoint", sample_mock)
+    monkeypatch.setattr("rvz.evaluate.report.sample_checkpoint", sample_mock)
 
     exit_code = cli.main(
         [
@@ -372,7 +421,7 @@ def test_sample_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     rollout_sample_mock = Mock(return_value={"strip": Path("runs/samples/r/rollout_strip.png")})
-    monkeypatch.setattr(cli, "sample_rollout_checkpoint", rollout_sample_mock)
+    monkeypatch.setattr("rvz.evaluate.report.sample_rollout_checkpoint", rollout_sample_mock)
     assert (
         cli.main(
             [
@@ -430,7 +479,7 @@ def test_bench_arguments_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         results=[LatencyStats(1, "meanflow", 1, 2, 5, 1.0, 0.1, 1.0, 1.1, 1000.0, None)],
     )
     bench_mock = Mock(return_value=bench_dummy)
-    monkeypatch.setattr(cli, "benchmark_latency", bench_mock)
+    monkeypatch.setattr("rvz.evaluate.bench.benchmark_latency", bench_mock)
 
     exit_code = cli.main(
         [

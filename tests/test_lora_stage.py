@@ -9,7 +9,7 @@ import pytest
 import torch
 from transformers import DINOv3ViTConfig, DINOv3ViTModel
 
-from fakes import write_synthetic_episode
+from fakes import fake_lpips, write_synthetic_episode
 from rvz.config import Config, DataConfig, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig
 from rvz.data.features import cache_features, feature_cache_dir
 from rvz.evaluate.bench import benchmark_latency
@@ -20,6 +20,8 @@ from rvz.models.aux import CrossCamPredictor
 from rvz.models.encoder import FrozenEncoder
 from rvz.train.loop import run as run_train
 from rvz.train.losses import loss_aux_cross_cam
+
+_mock_lpips = fake_lpips
 
 
 def _make_tiny_dinov3(*, input_res: int = 32, seed: int = 0) -> FrozenEncoder:
@@ -45,10 +47,6 @@ def _make_tiny_dinov3(*, input_res: int = 32, seed: int = 0) -> FrozenEncoder:
         mean=(0.5, 0.5, 0.5),
         std=(0.5, 0.5, 0.5),
     )
-
-
-def _mock_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return (pred - target).abs().mean(dim=(1, 2, 3))
 
 
 def test_aux_cross_cam_loss_gradients_and_frozen_teacher() -> None:

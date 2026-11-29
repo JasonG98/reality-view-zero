@@ -51,6 +51,11 @@ class DeterministicFakeEncoder:
         return base[:, None, :1] + 0.01 * idx + 0.001 * ch
 
 
+def fake_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """离线轻量 LPIPS 替身：逐样本 RGB 平均 L1，形状 `(B,)`。"""
+    return (pred - target).abs().mean(dim=(1, 2, 3))
+
+
 def _rot_z(angle_rad: float) -> np.ndarray:
     c, s = math.cos(angle_rad), math.sin(angle_rad)
     mat = np.eye(4, dtype=np.float32)

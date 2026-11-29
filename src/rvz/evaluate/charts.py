@@ -22,6 +22,25 @@ _PALETTE: tuple[tuple[int, int, int], ...] = (
 )
 
 
+def _draw_y_axis_grid(
+    draw: ImageDraw.ImageDraw,
+    *,
+    pad_l: int,
+    pad_t: int,
+    plot_w: int,
+    plot_h: int,
+    y_min: float,
+    y_max: float,
+) -> None:
+    """绘制 6 条水平参考网格与纵轴刻度，漂移曲线与帕累托图共用。"""
+    for tick_idx in range(6):
+        frac = tick_idx / 5.0
+        y = round(pad_t + plot_h * (1.0 - frac))
+        val = y_min + frac * (y_max - y_min)
+        draw.line([(pad_l, y), (pad_l + plot_w, y)], fill=(225, 228, 234), width=1)
+        draw.text((12, y - 6), f"{val:.3f}", fill=(80, 84, 92))
+
+
 def plot_drift_curves(
     series: Sequence[tuple[str, Sequence[float]]],
     out_path: str | Path,
@@ -47,13 +66,7 @@ def plot_drift_curves(
     draw = ImageDraw.Draw(img)
     draw.text((pad_l, 16), title, fill=(25, 25, 30))
 
-    # 绘制水平参考网格与纵轴刻度。
-    for tick_idx in range(6):
-        frac = tick_idx / 5.0
-        y = round(pad_t + plot_h * (1.0 - frac))
-        val = y_min + frac * (y_max - y_min)
-        draw.line([(pad_l, y), (pad_l + plot_w, y)], fill=(225, 228, 234), width=1)
-        draw.text((12, y - 6), f"{val:.3f}", fill=(80, 84, 92))
+    _draw_y_axis_grid(draw, pad_l=pad_l, pad_t=pad_t, plot_w=plot_w, plot_h=plot_h, y_min=y_min, y_max=y_max)
 
     # 绘制坐标轴与横轴刻度；长滚动序列（如 K=30）按步长抽稀标签并始终保留首尾 k1/kK。
     draw.line([(pad_l, pad_t), (pad_l, pad_t + plot_h)], fill=(60, 64, 72), width=2)
@@ -120,12 +133,7 @@ def plot_pareto_steps(
     draw = ImageDraw.Draw(img)
     draw.text((pad_l, 16), title, fill=(25, 25, 30))
 
-    for tick_idx in range(6):
-        frac = tick_idx / 5.0
-        y = round(pad_t + plot_h * (1.0 - frac))
-        y_val = y_min + frac * (y_max - y_min)
-        draw.line([(pad_l, y), (pad_l + plot_w, y)], fill=(225, 228, 234), width=1)
-        draw.text((12, y - 6), f"{y_val:.3f}", fill=(80, 84, 92))
+    _draw_y_axis_grid(draw, pad_l=pad_l, pad_t=pad_t, plot_w=plot_w, plot_h=plot_h, y_min=y_min, y_max=y_max)
 
     # 对数横轴刻度（覆盖 5ms–500ms 常见端到端区间）。
     for tick_ms in (5, 10, 20, 50, 100, 250, 500):

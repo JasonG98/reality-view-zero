@@ -262,7 +262,8 @@ def cache_features(
         raise FileNotFoundError(f"未在 {raw_path} 找到任何 ep_*.npz 文件")
 
     with np.load(episodes[0][1], allow_pickle=False) as first_loaded:
-        first_meta = parse_episode_meta({name: first_loaded[name] for name in first_loaded.files})
+        # 只解压 meta_json，避免为读取 schema 版本而载入整段 RGB 数组。
+        first_meta = parse_episode_meta({"meta_json": first_loaded["meta_json"]})
     ep_schema_version = int(first_meta["schema_version"])  # type: ignore[arg-type]
 
     out_path.mkdir(parents=True, exist_ok=True)

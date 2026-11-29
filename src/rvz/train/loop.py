@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from rvz.config import Config, LrScheduleName, dump_config
+from rvz.config import GENERATOR_STAGES, Config, LrScheduleName, StageName, dump_config
 from rvz.data.dataset import (
     EpisodeDataset,
     RolloutWindowDataset,
@@ -45,8 +45,6 @@ from rvz.train.losses import (
 
 logger = logging.getLogger(__name__)
 
-StageName = Literal["regress", "fm", "fm_rec", "meanflow", "lora"]
-_GENERATOR_STAGES = ("fm", "fm_rec", "meanflow", "lora")
 TrainModel = RegressBaseline | Generator
 _INIT_ARCH_KEYS = ("feat_dim", "num_ctx_patches", "encoder_res", "drone_res", "patch", "dim", "depth", "heads")
 CheckpointValue = (
@@ -266,7 +264,7 @@ def _build_stage_model(stage: StageName, cfg: Config, *, feat_dim: int, num_patc
             heads=cfg.model.heads,
             num_ctx_steps=num_ctx_steps,
         )
-    if stage in _GENERATOR_STAGES:
+    if stage in GENERATOR_STAGES:
         use_prev = (
             (stage == "fm_rec")
             or (stage == "meanflow" and cfg.train.meanflow_use_prev)
@@ -307,7 +305,7 @@ def _init_model_from_checkpoint(
         raise FileNotFoundError(f"init_from checkpoint 不存在：{source_path}")
     checkpoint = torch.load(source_path, map_location="cpu", weights_only=True)
     source_stage = str(checkpoint["stage"])
-    if not isinstance(model, Generator) or source_stage not in _GENERATOR_STAGES:
+    if not isinstance(model, Generator) or source_stage not in GENERATOR_STAGES:
         raise ValueError(f"init_from 仅支持 Generator 阶段间热启动，源 stage={source_stage!r}")
     source_meta = checkpoint["model_meta"]
     target_meta = model.model_meta()
@@ -393,7 +391,7 @@ def run(
     device: torch.device | None = None,
 ) -> Path:
     """运行指定阶段训练，写入 config.yaml、log.jsonl 与 ckpt/latest.pt。"""
-    if stage not in ("regress", *_GENERATOR_STAGES):
+    if stage not in ("regress", *GENERATOR_STAGES):
         raise ValueError(f"不支持的训练阶段：{stage!r}")
     if resume and init_from is not None:
         raise ValueError("resume 与 init_from 不能同时指定")
@@ -411,7 +409,7 @@ def run(
     active_encoder: FrozenEncoder | None = None
     aux_predictor: CrossCamPredictor | None = None
     if stage == "lora":
-        dataset = make_dataset(cfg, split="train", use_cache=False, seeds=seeds)
+        dataset = make_dataset(cfg, split="train", use_cache=False, seeds=seeds, load_fg_mask=False)
         active_encoder = encoder if encoder is not None else FrozenEncoder.from_config(cfg.encoder)
         if not active_encoder.lora_enabled:
             active_encoder.enable_lora(cfg.train.lora_r, cfg.train.lora_alpha)
@@ -421,7 +419,7 @@ def run(
         feat_dim = active_encoder.embed_dim
         num_patches = active_encoder.num_patches
     else:
-        dataset = make_dataset(cfg, split="train", use_cache=True, seeds=seeds)
+        dataset = make_dataset(cfg, split="train", use_cache=True, seeds=seeds, load_fg_mask=False)
         assert dataset.manifest is not None
         feat_dim = dataset.manifest.embed_dim
         num_patches = dataset.manifest.num_patches
@@ -574,9 +572,11 @@ def run(
             prev_source_rgb: torch.Tensor | None = None
             if use_self_forcing:
                 assert window_iter is not None and isinstance(model, Generator)
-                window_batches = [wb.to(target_device) for wb in next(window_iter)]
+                raw_window = next(window_iter)
                 if float(torch.rand(1, generator=noise_gen).item()) < cfg.train.self_forcing_prob:
-                    depth_k = int(torch.randint(1, len(window_batches), (1,), generator=noise_gen).item())
+                    depth_k = int(torch.randint(1, len(raw_window), (1,), generator=noise_gen).item())
+                    # 只搬运 rollout 实际消费的 0..depth_k 帧，避免整窗 L 帧全部上显存。
+                    window_batches = [wb.to(target_device) for wb in raw_window[: depth_k + 1]]
                     prev_gen = _rollout_self_forcing_prev(
                         model,
                         window_batches,
@@ -590,7 +590,7 @@ def run(
                     prev_pred_clean = prev_gen
                     prev_gt_clean = batch.prev_rgb
                 else:
-                    batch = window_batches[-1]
+                    batch = raw_window[-1].to(target_device)
                     prev_source_rgb = batch.prev_rgb
             else:
                 assert batches is not None

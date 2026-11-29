@@ -54,6 +54,13 @@ def peak_memory_mb(device: torch.device) -> float | None:
     return None
 
 
+def allocated_memory_mb(device: torch.device) -> float | None:
+    """返回 CUDA 当前已分配显存（MiB），非 CUDA 设备返回 None。"""
+    if device.type == "cuda":
+        return float(torch.cuda.memory_allocated(device)) / (1024.0 * 1024.0)
+    return None
+
+
 def device_name(device: torch.device) -> str:
     """返回可读的加速器或处理器名称，用于基准测试报告。"""
     if device.type == "cuda":

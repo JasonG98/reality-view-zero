@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from fakes import DeterministicFakeEncoder
+from fakes import DeterministicFakeEncoder, fake_lpips
 from rvz.config import Config, DataConfig, EncoderConfig, ModelConfig, SimConfig, TrainConfig
 from rvz.data.features import cache_features, feature_cache_dir
 from rvz.evaluate.bench import benchmark_latency
@@ -19,9 +19,7 @@ from rvz.evaluate.rollout import evaluate_rollout
 from rvz.sim.record import generate_many
 from rvz.train.loop import run as run_train
 
-
-def _mock_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return (pred - target).abs().mean(dim=(1, 2, 3))
+_mock_lpips = fake_lpips
 
 
 def test_pipeline_tiny_sim_cache_regress_eval(tmp_path: Path) -> None:

@@ -6,18 +6,15 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from rvz.config import SCHEMA_VERSION_V3, Config, EncoderConfig
+from rvz.config import SCHEMA_VERSION_V3, Config, EncoderConfig, SplitName
 from rvz.data.features import Manifest, feature_cache_dir, load_manifest, parse_episode_seed
 from rvz.data.schema import parse_episode_meta, validate_episode
 from rvz.geometry import relative, scale_K
-
-SplitName = Literal["train", "val", "test"]
 
 # SPEC §3.2 规定的 half-open seed 划分。
 SPLIT_SEED_RANGES: dict[SplitName, tuple[int, int]] = {
@@ -226,6 +223,7 @@ class EpisodeDataset(Dataset[Sample]):
         seeds: Sequence[int] | None = None,
         max_cached_episodes: int = 512,
         ctx_offsets: Sequence[int] = (-1, 0),
+        load_fg_mask: bool = True,
     ) -> None:
         if max_cached_episodes <= 0:
             raise ValueError("max_cached_episodes 必须为正整数")
@@ -235,6 +233,7 @@ class EpisodeDataset(Dataset[Sample]):
         if any(a >= b for a, b in zip(offsets, offsets[1:], strict=False)):
             raise ValueError(f"ctx_offsets 必须严格递增：{offsets}")
         self._ctx_offsets = offsets
+        self._load_fg_mask = load_fg_mask
         self.use_cache = use_cache
         self.encoder_cfg = encoder_cfg
         self.manifest: Manifest | None = None
@@ -362,7 +361,7 @@ class EpisodeDataset(Dataset[Sample]):
             robot_rgb = None if self.use_cache else np.array(loaded["robot_rgb"], dtype=np.uint8, copy=True)
             fg_mask = (
                 np.array(loaded["fg_mask"], dtype=np.uint8, copy=True)
-                if (ep.has_fg_mask and "fg_mask" in loaded.files)
+                if (self._load_fg_mask and ep.has_fg_mask and "fg_mask" in loaded.files)
                 else None
             )
         entry = (drone_rgb, robot_rgb, fg_mask)
@@ -471,6 +470,7 @@ def make_dataset(
     seeds: Sequence[int] | None = None,
     raw_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
+    load_fg_mask: bool = True,
 ) -> EpisodeDataset:
     """按 Config 构建 EpisodeDataset；缓存模式自动解析并校验 manifest。"""
     resolved_raw = Path(raw_dir) if raw_dir is not None else Path(cfg.data.raw_dir)
@@ -486,4 +486,5 @@ def make_dataset(
         seeds=seeds,
         max_cached_episodes=cfg.data.max_cached_episodes,
         ctx_offsets=cfg.data.ctx_offsets,
+        load_fg_mask=load_fg_mask,
     )

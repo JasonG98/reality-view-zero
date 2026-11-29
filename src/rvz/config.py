@@ -21,6 +21,11 @@ PropStyleSet = Literal["in_dist", "ood"]
 MeanFlowVariant = Literal["pmf", "emf"]
 LrScheduleName = Literal["constant", "cosine"]
 LoraBaseStage = Literal["meanflow", "fm_rec"]
+SplitName = Literal["train", "val", "test"]
+StageName = Literal["regress", "fm", "fm_rec", "meanflow", "lora"]
+GENERATOR_STAGES: tuple[StageName, ...] = ("fm", "fm_rec", "meanflow", "lora")
+BenchKind = Literal["auto", "fm", "meanflow"]
+AblationMode = Literal["none", "no_pose", "no_time", "drop_1cam", "drop_2cam"]
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,7 @@ uv run rvz eval --config configs/mac_debug.yaml --baseline copy_nearest_cam --sp
 uv run rvz eval --config configs/mac_debug.yaml --checkpoint runs/regress_d0/ckpt/latest.pt --split val --out runs/eval_regress
 # v2 最新归档模型（224×256 Hourglass DiT、动态场景、360° 自由机位与实时交互预览）
 uv run rvz viewer --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --seed 20000 --drone-index 1 --steps 4
+uv run rvz viewer --web --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --seed 20000 --drone-index 1 --steps 4
 uv run rvz eval --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --split test --steps 1,4 --buckets
 uv run rvz eval --config checkpoints/v2_m10_sf_rec/config.yaml --checkpoint checkpoints/v2_m10_sf_rec/model.pt --seeds 20000:20025 --rollout 30 --steps 4 --drift-threshold 1.25
 uv run pytest -m "not slow and not gpu"

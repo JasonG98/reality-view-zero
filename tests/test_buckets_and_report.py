@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-from fakes import DeterministicFakeEncoder, write_synthetic_episode
+from fakes import DeterministicFakeEncoder, fake_lpips, write_synthetic_episode
 from rvz import cli
 from rvz.config import Config, DataConfig, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig
 from rvz.data.features import cache_features, feature_cache_dir
@@ -18,9 +18,7 @@ from rvz.evaluate.report import build_report, sample_checkpoint
 from rvz.evaluate.rollout import evaluate_rollout, temporal_flicker
 from rvz.train.loop import run as run_train
 
-
-def _mock_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return (pred - target).abs().mean(dim=(1, 2, 3))
+_mock_lpips = fake_lpips
 
 
 def test_bucketize_boundaries_and_empty_bucket_aggregation() -> None:

@@ -4,29 +4,27 @@ import importlib.metadata
 import json
 import math
 import platform
-import subprocess
 import sys
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Protocol
 
 import numpy as np
 import torch
 
-from rvz.config import Config
+from rvz.config import BenchKind, Config
 from rvz.data.features import PatchEncoder
 from rvz.device import device_name, get_device, peak_memory_mb, reset_peak_memory, sync
-from rvz.evaluate.metrics import load_checkpoint_bundle
+from rvz.evaluate.metrics import git_hash, load_checkpoint_bundle
 from rvz.geometry import intrinsics_from_fovy
 from rvz.models.encoder import FrozenEncoder
 from rvz.models.generator import Generator, GeneratorCondition, build_condition
 from rvz.models.sampler import SamplerKind
 from rvz.models.sampler import sample as sample_generator
 
-BenchKind = Literal["auto", "fm", "meanflow"]
 _DEFAULT_FEAT_DIM = 768
 _ENCODER_PATCH_SIZE = 16
 
@@ -85,11 +83,6 @@ class BenchReport:
     lora_merged: bool = False
 
 
-def _git_hash() -> str | None:
-    proc = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
 def _make_synthetic_bench_condition(gen: Generator, device: torch.device, *, use_prev: bool) -> GeneratorCondition:
     """构造 batch=1 确定性合成几何与特征条件，用于脱离数据盘独立测速。"""
     rng = torch.Generator().manual_seed(0)
@@ -132,6 +125,60 @@ def _make_synthetic_bench_condition(gen: Generator, device: torch.device, *, use
     )
 
 
+class _TimedCall(Protocol):
+    """被计时的无参张量调用（采样器或编码器前向）。"""
+
+    def __call__(self) -> torch.Tensor: ...
+
+
+@dataclass(frozen=True)
+class _TimingStats:
+    mean_ms: float
+    std_ms: float
+    p50_ms: float
+    p95_ms: float
+    fps: float
+    peak_memory_mb: float | None
+
+
+def _time_callable(
+    call: _TimedCall,
+    device: torch.device,
+    *,
+    warmup: int,
+    iters: int,
+    nonfinite_message: str,
+) -> _TimingStats:
+    """按 SPEC §7.5 预热并计时一个无参调用（前后同步设备），返回延迟分位数与峰值显存。"""
+    with torch.no_grad():
+        for _ in range(warmup):
+            call()
+        sync(device)
+
+        reset_peak_memory(device)
+        elapsed_ms: list[float] = []
+        for _ in range(iters):
+            sync(device)
+            start = time.perf_counter()
+            out = call()
+            sync(device)
+            elapsed_ms.append((time.perf_counter() - start) * 1000.0)
+        assert torch.isfinite(out).all(), nonfinite_message
+        mem_mb = peak_memory_mb(device)
+
+    arr = np.asarray(elapsed_ms, dtype=np.float64)
+    mean_ms = float(arr.mean())
+    assert math.isfinite(mean_ms) and mean_ms > 0.0
+    return _TimingStats(
+        mean_ms=round(mean_ms, 4),
+        std_ms=round(float(arr.std(ddof=0)), 4),
+        p50_ms=round(float(np.percentile(arr, 50)), 4),
+        p95_ms=round(float(np.percentile(arr, 95)), 4),
+        fps=round(1000.0 / mean_ms, 2),
+        peak_memory_mb=round(mem_mb, 2) if mem_mb is not None else None,
+    )
+
+
 def measure_latency(
     gen: Generator,
     cond: GeneratorCondition,
@@ -151,40 +198,25 @@ def measure_latency(
 
     gen.eval()
     sample_gen = torch.Generator().manual_seed(sample_seed)
-    with torch.no_grad():
-        for _ in range(warmup):
-            sample_generator(gen, cond, steps=steps, kind=kind, generator=sample_gen)
-        sync(device)
-
-        reset_peak_memory(device)
-        elapsed_ms: list[float] = []
-        for _ in range(iters):
-            sync(device)
-            start = time.perf_counter()
-            out = sample_generator(gen, cond, steps=steps, kind=kind, generator=sample_gen)
-            sync(device)
-            elapsed_ms.append((time.perf_counter() - start) * 1000.0)
-        assert torch.isfinite(out).all(), "bench 采样输出出现非有限值"
-        mem_mb = peak_memory_mb(device)
-
-    arr = np.asarray(elapsed_ms, dtype=np.float64)
-    mean_ms = float(arr.mean())
-    std_ms = float(arr.std(ddof=0))
-    p50_ms = float(np.percentile(arr, 50))
-    p95_ms = float(np.percentile(arr, 95))
-    assert math.isfinite(mean_ms) and mean_ms > 0.0
+    stats = _time_callable(
+        lambda: sample_generator(gen, cond, steps=steps, kind=kind, generator=sample_gen),
+        device,
+        warmup=warmup,
+        iters=iters,
+        nonfinite_message="bench 采样输出出现非有限值",
+    )
     return LatencyStats(
         steps=steps,
         kind=kind,
         batch_size=int(cond.ctx_feats.shape[0]),
         warmup=warmup,
         iters=iters,
-        mean_ms=round(mean_ms, 4),
-        std_ms=round(std_ms, 4),
-        p50_ms=round(p50_ms, 4),
-        p95_ms=round(p95_ms, 4),
-        fps=round(1000.0 / mean_ms, 2),
-        peak_memory_mb=round(mem_mb, 2) if mem_mb is not None else None,
+        mean_ms=stats.mean_ms,
+        std_ms=stats.std_ms,
+        p50_ms=stats.p50_ms,
+        p95_ms=stats.p95_ms,
+        fps=stats.fps,
+        peak_memory_mb=stats.peak_memory_mb,
     )
 
 
@@ -208,40 +240,25 @@ def measure_encoder_latency(
 
     rng = torch.Generator().manual_seed(0)
     rgb = torch.rand((num_cams, 3, input_res, input_res), generator=rng, dtype=torch.float32).to(device)
-    with torch.no_grad():
-        for _ in range(warmup):
-            encoder.encode(rgb)
-        sync(device)
-
-        reset_peak_memory(device)
-        elapsed_ms: list[float] = []
-        for _ in range(iters):
-            sync(device)
-            start = time.perf_counter()
-            tokens = encoder.encode(rgb)
-            sync(device)
-            elapsed_ms.append((time.perf_counter() - start) * 1000.0)
-        assert torch.isfinite(tokens).all(), "编码器 bench 输出出现非有限值"
-        mem_mb = peak_memory_mb(device)
-
-    arr = np.asarray(elapsed_ms, dtype=np.float64)
-    mean_ms = float(arr.mean())
-    std_ms = float(arr.std(ddof=0))
-    p50_ms = float(np.percentile(arr, 50))
-    p95_ms = float(np.percentile(arr, 95))
-    assert math.isfinite(mean_ms) and mean_ms > 0.0
+    stats = _time_callable(
+        lambda: encoder.encode(rgb),
+        device,
+        warmup=warmup,
+        iters=iters,
+        nonfinite_message="编码器 bench 输出出现非有限值",
+    )
     return EncoderLatencyStats(
         encoder_id=encoder.encoder_id,
         num_cams=num_cams,
         input_res=input_res,
         warmup=warmup,
         iters=iters,
-        mean_ms=round(mean_ms, 4),
-        std_ms=round(std_ms, 4),
-        p50_ms=round(p50_ms, 4),
-        p95_ms=round(p95_ms, 4),
-        fps=round(1000.0 / mean_ms, 2),
-        peak_memory_mb=round(mem_mb, 2) if mem_mb is not None else None,
+        mean_ms=stats.mean_ms,
+        std_ms=stats.std_ms,
+        p50_ms=stats.p50_ms,
+        p95_ms=stats.p95_ms,
+        fps=stats.fps,
+        peak_memory_mb=stats.peak_memory_mb,
     )
 
 
@@ -376,7 +393,7 @@ def benchmark_latency(
         device_name=device_name(target_device),
         torch_version=str(torch.__version__),
         rvz_version=importlib.metadata.version("reality-view-zero"),
-        git_hash=_git_hash(),
+        git_hash=git_hash(),
         timestamp=datetime.now(UTC).isoformat(),
         checkpoint=str(Path(checkpoint_path)) if checkpoint_path is not None else None,
         stage=stage,

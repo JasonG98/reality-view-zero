@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>rvz Web Viewer</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="connDot" title="连接状态"></span>
+        <span class="brand-name">rvz</span>
+        <span class="brand-sub" id="modeBadge">实时预览</span>
+      </div>
+
+      <div class="controls">
+        <label class="field" title="切换场景布局与轨迹的随机种子">
+          <span>Seed</span>
+          <input type="number" id="seedInput" min="0" step="1" value="0" />
+          <button type="button" class="btn btn-sm" id="applySeedBtn">切换</button>
+        </label>
+
+        <label class="field" title="选择无人机预设机位">
+          <span>机位</span>
+          <select id="droneSelect">
+            <option value="0">0</option>
+          </select>
+        </label>
+
+        <div class="segmented" id="stepsGroup" title="生成采样步数（快捷键 1 / 2 / 4）">
+          <button type="button" class="seg-btn" data-steps="1">1 步</button>
+          <button type="button" class="seg-btn" data-steps="2">2 步</button>
+          <button type="button" class="seg-btn" data-steps="4">4 步</button>
+        </div>
+
+        <div class="divider"></div>
+
+        <button type="button" class="btn btn-primary" id="pauseBtn" title="暂停或继续播放（Space）">暂停</button>
+        <button type="button" class="btn" id="stepBtn" title="暂停并前进一帧（. 或 N）">单步</button>
+        <button type="button" class="btn" id="resetBtn" title="重置机位偏移与历史帧（R）">重置</button>
+
+        <div class="divider"></div>
+
+        <button type="button" class="btn" id="diffBtn" title="显示模型生成与仿真视角的误差热力图（D）">误差图</button>
+        <button type="button" class="btn" id="snapshotBtn" title="保存当前画面的无损对比图（PNG）">保存快照</button>
+      </div>
+    </header>
+
+    <section class="metrics-bar" aria-label="实时状态指标">
+      <div class="metric"><span class="metric-label">Step</span><span class="metric-value" id="mStep">--</span></div>
+      <div class="metric" id="mInferWrap"><span class="metric-label">Infer</span><span class="metric-value" id="mInfer">--</span></div>
+      <div class="metric"><span class="metric-label">FPS</span><span class="metric-value" id="mFps">--</span></div>
+      <div class="metric" id="mPsnrWrap"><span class="metric-label">PSNR</span><span class="metric-value" id="mPsnr">--</span></div>
+      <div class="metric" id="mMaeWrap"><span class="metric-label">MAE</span><span class="metric-value" id="mMae">--</span></div>
+      <div class="metric"><span class="metric-label">Dist</span><span class="metric-value" id="mDist">--</span></div>
+      <div class="metric"><span class="metric-label">Elev</span><span class="metric-value" id="mElev">--</span></div>
+      <div class="metric"><span class="metric-label">Azim</span><span class="metric-value" id="mAzim">--</span></div>
+      <div class="error-banner hidden" id="errorBanner"></div>
+    </section>
+
+    <main class="viewport" id="viewport">
+      <div class="panel-grid cols-2" id="panelGrid">
+        <article class="panel-card" data-panel="robot">
+          <div class="panel-header">
+            <span class="panel-title">车载四路相机</span>
+            <span class="panel-tag">4-Cam</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-robot"></canvas>
+          </div>
+        </article>
+
+        <article class="panel-card" data-panel="gt">
+          <div class="panel-header">
+            <span class="panel-title">无人机仿真视角</span>
+            <span class="panel-tag">Ground Truth</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-gt"></canvas>
+          </div>
+        </article>
+
+        <article class="panel-card hidden" data-panel="pred" id="panelPred">
+          <div class="panel-header">
+            <span class="panel-title">模型生成视角</span>
+            <span class="panel-tag" id="predTag">4 步采样</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-pred"></canvas>
+          </div>
+        </article>
+
+        <article class="panel-card hidden" data-panel="diff" id="panelDiff">
+          <div class="panel-header">
+            <span class="panel-title">误差热力图</span>
+            <span class="panel-tag">×3 L1</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-diff"></canvas>
+          </div>
+        </article>
+      </div>
+    </main>
+
+    <details class="dock" open>
+      <summary class="dock-summary">
+        <span>机位微调与快捷键</span>
+        <span class="dock-hint">画面内左键拖拽旋转视角 · 滚轮拉近/拉远</span>
+      </summary>
+      <div class="dock-body">
+        <div class="sliders">
+          <label class="slider-item">
+            <div class="slider-head"><span>距离偏移</span><strong id="valDist">0.00 m</strong></div>
+            <input type="range" id="sliderDist" min="-2.5" max="2.5" step="0.05" value="0" />
+          </label>
+          <label class="slider-item">
+            <div class="slider-head"><span>高度偏移</span><strong id="valHeight">0.00 m</strong></div>
+            <input type="range" id="sliderHeight" min="-1.5" max="2.0" step="0.05" value="0" />
+          </label>
+          <label class="slider-item">
+            <div class="slider-head"><span>俯仰偏移</span><strong id="valElev">0.0°</strong></div>
+            <input type="range" id="sliderElev" min="-75" max="60" step="1" value="0" />
+          </label>
+          <label class="slider-item">
+            <div class="slider-head"><span>方位偏移</span><strong id="valAz">0.0°</strong></div>
+            <input type="range" id="sliderAz" min="-180" max="180" step="1" value="0" />
+          </label>
+        </div>
+
+        <div class="shortcuts">
+          <span><kbd>拖拽</kbd> 旋转视角</span>
+          <span><kbd>滚轮</kbd> / <kbd>W</kbd><kbd>S</kbd> 拉近拉远</span>
+          <span><kbd>Q</kbd><kbd>E</kbd> 升降高度</span>
+          <span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> 微调视角</span>
+          <span><kbd>1</kbd><kbd>2</kbd><kbd>4</kbd> 采样步数</span>
+          <span><kbd>Space</kbd> 暂停/继续</span>
+          <span><kbd>.</kbd> / <kbd>N</kbd> 单步前进</span>
+          <span><kbd>D</kbd> 误差图</span>
+          <span><kbd>R</kbd> 重置</span>
+        </div>
+      </div>
+    </details>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -58,31 +58,21 @@ def summarize_values(values: Sequence[float]) -> MetricSummary:
     return MetricSummary(mean=round(mean, 6), std=round(std, 6))
 
 
+def _bucket_label(value: float, edges: tuple[float, float], labels: tuple[str, ...]) -> str:
+    """按两个升序阈值把标量映射到三段标签。"""
+    low, high = edges
+    if value < low:
+        return labels[0]
+    if value < high:
+        return labels[1]
+    return labels[2]
+
+
 def bucketize(sample_meta: SampleBucketMeta) -> dict[str, str]:
     """将样本几何与诊断属性映射到 SPEC §7.3 四维分桶标签。"""
-    near_lim, far_lim = DISTANCE_BUCKET_EDGES_M
-    if sample_meta.distance_m < near_lim:
-        dist_label = BUCKET_SCHEMAS["distance"][0]
-    elif sample_meta.distance_m < far_lim:
-        dist_label = BUCKET_SCHEMAS["distance"][1]
-    else:
-        dist_label = BUCKET_SCHEMAS["distance"][2]
-
-    low_lim, high_lim = HEIGHT_BUCKET_EDGES_M
-    if sample_meta.height_m < low_lim:
-        height_label = BUCKET_SCHEMAS["height"][0]
-    elif sample_meta.height_m < high_lim:
-        height_label = BUCKET_SCHEMAS["height"][1]
-    else:
-        height_label = BUCKET_SCHEMAS["height"][2]
-
-    straight_lim, sharp_lim = YAW_RATE_BUCKET_EDGES_DEG
-    if sample_meta.step_yaw_deg < straight_lim:
-        yaw_label = BUCKET_SCHEMAS["yaw_rate"][0]
-    elif sample_meta.step_yaw_deg < sharp_lim:
-        yaw_label = BUCKET_SCHEMAS["yaw_rate"][1]
-    else:
-        yaw_label = BUCKET_SCHEMAS["yaw_rate"][2]
+    dist_label = _bucket_label(sample_meta.distance_m, DISTANCE_BUCKET_EDGES_M, BUCKET_SCHEMAS["distance"])
+    height_label = _bucket_label(sample_meta.height_m, HEIGHT_BUCKET_EDGES_M, BUCKET_SCHEMAS["height"])
+    yaw_label = _bucket_label(sample_meta.step_yaw_deg, YAW_RATE_BUCKET_EDGES_DEG, BUCKET_SCHEMAS["yaw_rate"])
 
     if sample_meta.occlusion_hidden:
         rig_label = "occlusion_hidden"

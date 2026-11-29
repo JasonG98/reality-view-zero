@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from fakes import DeterministicFakeEncoder, write_synthetic_episode
+from fakes import DeterministicFakeEncoder, fake_lpips, write_synthetic_episode
 from rvz.config import Config, DataConfig, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig, load_config
 from rvz.data.dataset import EpisodeDataset, make_dataset
 from rvz.data.features import cache_features, feature_cache_dir
@@ -22,9 +22,7 @@ from rvz.sim.record import InteractiveSimLoop, generate_episode
 from rvz.sim.scene import build_scene
 from rvz.train.loop import run as run_train
 
-
-def _fake_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return (pred - target).abs().mean(dim=(1, 2, 3))
+_fake_lpips = fake_lpips
 
 
 def test_schema_v2_and_v3_validation(tmp_path: Path) -> None:

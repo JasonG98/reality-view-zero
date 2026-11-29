@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 from transformers import DINOv3ViTConfig, DINOv3ViTModel
 
-from fakes import DeterministicFakeEncoder, write_synthetic_episode
+from fakes import DeterministicFakeEncoder, fake_lpips, write_synthetic_episode
 from rvz import cli
 from rvz.config import Config, DataConfig, EncoderConfig, EvalConfig, ModelConfig, SimConfig, TrainConfig, load_config
 from rvz.data.features import cache_features, feature_cache_dir
@@ -26,9 +26,7 @@ from rvz.train.loop import p_drop_at_step
 from rvz.train.loop import run as run_train
 from rvz.viewer import LiveInferenceSession, run_viewer_headless
 
-
-def _mock_lpips(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return (pred - target).abs().mean(dim=(1, 2, 3))
+_mock_lpips = fake_lpips
 
 
 def _make_tiny_encoder() -> FrozenEncoder:
@@ -269,7 +267,7 @@ def test_cli_viewer_headless_and_bench_merge_lora_dispatch(monkeypatch: pytest.M
             "rss_late_mb": 100.0,
         }
     )
-    monkeypatch.setattr(cli, "run_viewer_headless", headless)
+    monkeypatch.setattr("rvz.viewer.run_viewer_headless", headless)
     assert (
         cli.main(
             [
@@ -303,7 +301,7 @@ def test_cli_viewer_headless_and_bench_merge_lora_dispatch(monkeypatch: pytest.M
     bench_mock.return_value.iters = 1
     bench_mock.return_value.encoder_stats = None
     bench_mock.return_value.results = []
-    monkeypatch.setattr(cli, "benchmark_latency", bench_mock)
+    monkeypatch.setattr("rvz.evaluate.bench.benchmark_latency", bench_mock)
     assert cli.main(["bench", "--checkpoint", "runs/lora/ckpt/latest.pt", "--merge-lora", "--steps", "1"]) == 0
     assert bench_mock.call_args.kwargs["merge_lora"] is True
 

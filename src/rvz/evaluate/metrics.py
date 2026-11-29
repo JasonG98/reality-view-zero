@@ -10,14 +10,14 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 import lpips
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from rvz.config import Config, EncoderConfig
+from rvz.config import GENERATOR_STAGES, AblationMode, Config, EncoderConfig
 from rvz.data.dataset import EpisodeDataset, Sample, SampleBatch, SplitName, collate_samples, make_dataset
 from rvz.device import autocast_ctx, get_device
 from rvz.evaluate.buckets import BucketStats, MetricSummary, SampleBucketMeta, aggregate_buckets, summarize_values
@@ -34,10 +34,8 @@ SSIM_C2 = 0.03**2
 PSNR_MSE_FLOOR = 1e-10
 _UNIT_RANGE_TOL = 1e-3
 G4_DRIFT_RATIO_THRESHOLD = 1.3  # SPEC §11.1 G4 初值：第 10 步 LPIPS <= 1.3 * 第 1 步
-_GENERATOR_STAGES = ("fm", "fm_rec", "meanflow", "lora")
 
 EvalModel = RegressBaseline | Generator
-AblationMode = Literal["none", "no_pose", "no_time", "drop_1cam", "drop_2cam"]
 
 
 class LpipsEvaluator(Protocol):
@@ -265,7 +263,7 @@ def load_checkpoint_bundle(
     model: EvalModel
     if stage == "regress":
         model = RegressBaseline(**model_meta).to(target_device)
-    elif stage in _GENERATOR_STAGES:
+    elif stage in GENERATOR_STAGES:
         model = Generator(**model_meta).to(target_device)
     else:
         raise ValueError(f"当前仅支持评估 regress/fm/fm_rec/meanflow/lora checkpoint，收到 stage={stage!r}")
@@ -316,17 +314,6 @@ def load_checkpoint_bundle(
         sampler_kind=sampler_kind,
         encoder=loaded_encoder,
     )
-
-
-def load_checkpoint_model(
-    checkpoint_path: str | Path,
-    *,
-    use_ema: bool = True,
-    device: torch.device | None = None,
-) -> tuple[str, EvalModel, bool]:
-    """加载 checkpoint（优先使用 EMA 权重）并置为 eval 模式。"""
-    bundle = load_checkpoint_bundle(checkpoint_path, use_ema=use_ema, device=device)
-    return bundle.stage, bundle.model, bundle.using_ema
 
 
 def _resolve_batch_ctx_feats(
@@ -401,7 +388,7 @@ def predict_batch(
         assert isinstance(model, RegressBaseline)
         with autocast_ctx(ctx_feats.device):
             return model(ctx_feats, ctx_T_tgt, tgt_T, K_tgt)
-    assert stage in _GENERATOR_STAGES and isinstance(model, Generator)
+    assert stage in GENERATOR_STAGES and isinstance(model, Generator)
     cond = build_condition(
         ctx_feats,
         ctx_T_tgt,
@@ -590,7 +577,7 @@ def _evaluate_loaded_bundle(
             timestamp=datetime.now(UTC).isoformat(),
             checkpoint=str(Path(checkpoint_path)),
             use_ema=bundle.using_ema,
-            sample_steps=step_count if bundle.stage in _GENERATOR_STAGES else None,
+            sample_steps=step_count if bundle.stage in GENERATOR_STAGES else None,
             rvz_version=rvz_ver,
             ablation=ablation,
             buckets=(
